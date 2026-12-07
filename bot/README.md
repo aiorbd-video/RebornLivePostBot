@@ -1,0 +1,40 @@
+# RebornLive Telegram Auto-Poster & Growth Bot
+
+A full-featured async Python Telegram bot built with `python-telegram-bot` v21+ to auto-post matches from RebornLive RSS 2.0 feeds (`rss.xml`, `rss-live.xml`, `rss-upcoming.xml`, `?category=cricket`, `?category=football`), check live/upcoming/ended matches, search by team or tournament, and cross-promote target channels/groups.
+
+## Quick Setup
+
+1. Install Python 3.10+ and dependencies:
+   ```bash
+   pip install -r requirements.txt
+   ```
+2. Copy `.env.example` to `.env` and fill in your `BOT_TOKEN` (from `@BotFather`) and your numeric `ADMIN_IDS` (get yours from `@userinfobot`):
+   ```bash
+   cp .env.example .env
+   ```
+3. Add your bot as **Administrator** to every Telegram channel or group you want to manage (with permission to post messages and pin messages).
+4. Start the bot:
+   ```bash
+   python bot.py
+   ```
+
+## Commands
+
+### User & Match Commands
+- `/start` — Open interactive match menu
+- `/live` — Show all currently LIVE NOW matches
+- `/upcoming` — Show all UPCOMING matches with BDT time
+- `/ended` — Show recently ended matches
+- `/cricket` / `/football` — Filter matches by sport
+- `/search <team or tournament>` — Search any match, team, or tournament
+
+### Admin Commands
+- `/admin` — Open interactive Telegram Admin Control Panel
+- `/channels` — List all managed channels & groups with member counts
+- `/addchannel <chat_id> [all|live|upcoming] [all|cricket|football]` — Register a channel or group
+- `/removechannel <chat_id>` — Remove a channel or group
+- `/post <search_query>` — Post matching match to all enabled channels
+- `/postlive` — Immediately broadcast all LIVE NOW matches
+- `/promote <invite_link> | <promo_text>` — Send cross-channel growth blast with CTA button
+- `/autopost <on|off>` — Toggle background RSS auto-posting
+- `/stats` — View network member reach & delivery stats

@@ -1,0 +1,6 @@
+{
+  "name": "RebornLive Bot Console",
+  "description": "Telegram RSS auto-posting bot, match monitor, channel manager, and cross-channel growth admin dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
