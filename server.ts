@@ -801,6 +801,31 @@ async function _renderMatchCardPngUncached(match: MatchItem): Promise<Buffer> {
   return resvg.render().asPng();
 }
 
+function isValidTelegramButtonUrl(rawUrl: string): boolean {
+  const u = rawUrl.trim();
+  if (!/^https?:\/\/\S+$/i.test(u)) return false;
+  try {
+    const parsed = new URL(u);
+    if ((parsed.hostname === 't.me' || parsed.hostname === 'telegram.me') && parsed.pathname.replace(/\//g, '').length === 0) {
+      return false;
+    }
+    return Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function safeTelegramPhotoCaption(htmlText: string): string {
+  if (htmlText.length <= 1000) return htmlText;
+  // Strip HTML tags safely before truncating so Telegram never rejects unclosed tags
+  const plain = htmlText
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/?(?:b|strong|i|em|code|blockquote|a)(?:\s+[^>]*)?>/gi, '')
+    .replace(/<[^>]+>/g, '')
+    .trim();
+  return plain.length > 1000 ? `${plain.slice(0, 997)}...` : plain;
+}
+
 async function sendTelegramPost(params: {
   chatId: string;
   htmlText: string;
@@ -811,38 +836,22 @@ async function sendTelegramPost(params: {
   pin?: boolean;
 }): Promise<number> {
   const inlineKeyboard = (params.buttons || [])
-    .filter((b) => b.text.trim() && /^https?:\/\//i.test(b.url.trim()))
+    .filter((b) => b.text.trim() && isValidTelegramButtonUrl(b.url))
     .map((b) => [{ text: b.text.trim(), url: b.url.trim() }]);
 
   const replyMarkup = inlineKeyboard.length > 0 ? { inline_keyboard: inlineKeyboard } : undefined;
+  const photoCaption = safeTelegramPhotoCaption(params.htmlText);
   let messageId = 0;
 
   const img = (params.imageUrl || '').trim();
   if (params.photoBuffer && params.photoBuffer.length > 0) {
-    const form = new FormData();
-    form.append('chat_id', params.chatId);
-    form.append('caption', params.htmlText);
-    form.append('parse_mode', 'HTML');
-    if (replyMarkup) form.append('reply_markup', JSON.stringify(replyMarkup));
-    form.append('photo', new Blob([new Uint8Array(params.photoBuffer)], { type: 'image/png' }), params.photoFilename || 'match-card.png');
-
-    const resp = await fetch(`https://api.telegram.org/bot${store.botToken}/sendPhoto`, {
-      method: 'POST',
-      body: form,
-    });
-    const json = (await resp.json()) as { ok: boolean; result?: { message_id?: number }; description?: string };
-    if (!json.ok) throw new Error(json.description || 'Telegram sendPhoto failed');
-    messageId = json.result?.message_id || 0;
-  } else if (img && img.startsWith('/src/assets/')) {
-    const localFilePath = path.resolve(process.cwd(), img.replace(/^\//, ''));
-    if (fs.existsSync(localFilePath)) {
+    try {
       const form = new FormData();
       form.append('chat_id', params.chatId);
-      form.append('caption', params.htmlText);
+      form.append('caption', photoCaption);
       form.append('parse_mode', 'HTML');
       if (replyMarkup) form.append('reply_markup', JSON.stringify(replyMarkup));
-      const fileBuf = fs.readFileSync(localFilePath);
-      form.append('photo', new Blob([fileBuf], { type: 'image/jpeg' }), path.basename(localFilePath));
+      form.append('photo', new Blob([new Uint8Array(params.photoBuffer)], { type: 'image/png' }), params.photoFilename || 'match-card.png');
 
       const resp = await fetch(`https://api.telegram.org/bot${store.botToken}/sendPhoto`, {
         method: 'POST',
@@ -851,16 +860,49 @@ async function sendTelegramPost(params: {
       const json = (await resp.json()) as { ok: boolean; result?: { message_id?: number }; description?: string };
       if (!json.ok) throw new Error(json.description || 'Telegram sendPhoto failed');
       messageId = json.result?.message_id || 0;
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : '';
+      if (isTelegramRemovalError(errMsg)) throw err;
+      // Fallback to text post if photo upload failed for formatting/size reasons
+    }
+  } else if (img && img.startsWith('/src/assets/')) {
+    const localFilePath = path.resolve(process.cwd(), img.replace(/^\//, ''));
+    if (fs.existsSync(localFilePath)) {
+      try {
+        const form = new FormData();
+        form.append('chat_id', params.chatId);
+        form.append('caption', photoCaption);
+        form.append('parse_mode', 'HTML');
+        if (replyMarkup) form.append('reply_markup', JSON.stringify(replyMarkup));
+        const fileBuf = fs.readFileSync(localFilePath);
+        form.append('photo', new Blob([fileBuf], { type: 'image/jpeg' }), path.basename(localFilePath));
+
+        const resp = await fetch(`https://api.telegram.org/bot${store.botToken}/sendPhoto`, {
+          method: 'POST',
+          body: form,
+        });
+        const json = (await resp.json()) as { ok: boolean; result?: { message_id?: number }; description?: string };
+        if (!json.ok) throw new Error(json.description || 'Telegram sendPhoto failed');
+        messageId = json.result?.message_id || 0;
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : '';
+        if (isTelegramRemovalError(errMsg)) throw err;
+      }
     }
   } else if (img && /^https?:\/\//i.test(img)) {
-    const res = await telegramApi('sendPhoto', {
-      chat_id: params.chatId,
-      photo: img,
-      caption: params.htmlText,
-      parse_mode: 'HTML',
-      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
-    });
-    messageId = (res.result as { message_id?: number })?.message_id || 0;
+    try {
+      const res = await telegramApi('sendPhoto', {
+        chat_id: params.chatId,
+        photo: img,
+        caption: photoCaption,
+        parse_mode: 'HTML',
+        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+      });
+      messageId = (res.result as { message_id?: number })?.message_id || 0;
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : '';
+      if (isTelegramRemovalError(errMsg)) throw err;
+    }
   }
 
   if (!messageId) {
