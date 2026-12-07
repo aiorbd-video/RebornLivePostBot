@@ -25,6 +25,7 @@ const BOT_DIR = path.resolve(process.cwd(), 'bot');
 
 interface InternalStore {
   botToken: string;
+  lastTelegramUpdateId?: number;
   bot: BotSettings;
   growth: GrowthSettings;
   matches: MatchItem[];
@@ -32,6 +33,10 @@ interface InternalStore {
   campaigns: GrowthCampaign[];
   logs: PostLogEntry[];
   diagnostics: FeedDiagnostic[];
+}
+
+function isTelegramRemovalError(msg: string): boolean {
+  return /forbidden|not a member|kicked|not enough rights|chat not found|administrator rights/i.test(msg);
 }
 
 const DEFAULT_TEMPLATE = `{status_badge} <b>{title}</b>
@@ -702,6 +707,12 @@ async function runAutoPosterTick(): Promise<void> {
           telegramMessageId: msgId,
         });
       } catch (err) {
+        const errMsg = err instanceof Error ? err.message : 'Unknown error';
+        if (isTelegramRemovalError(errMsg)) {
+          ch.adminStatus = 'removed';
+          ch.autoPost = false;
+          ch.enabled = false;
+        }
         store.logs.unshift({
           id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           timestamp: formatBdtNow(),
@@ -712,7 +723,7 @@ async function runAutoPosterTick(): Promise<void> {
           title: match.title,
           kind: 'match_auto',
           status: 'failed',
-          error: err instanceof Error ? err.message : 'Unknown error',
+          error: errMsg,
         });
       }
     }
@@ -1047,10 +1058,114 @@ async function startServer() {
       if (chatObj.title && ch.name === ch.chatId) ch.name = chatObj.title;
       if (chatObj.invite_link && !ch.inviteLink) ch.inviteLink = chatObj.invite_link;
       ch.lastVerifiedAt = formatBdtNow();
+      ch.adminStatus = 'admin';
       saveStore(store);
       res.json({ ok: true, channel: ch, snapshot: toSnapshot() });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Verification failed' });
+      const errMsg = err instanceof Error ? err.message : 'Verification failed';
+      if (isTelegramRemovalError(errMsg)) {
+        ch.adminStatus = 'removed';
+        ch.autoPost = false;
+        ch.enabled = false;
+        saveStore(store);
+      }
+      res.status(400).json({ ok: false, error: errMsg, snapshot: toSnapshot() });
+    }
+  });
+
+  app.post('/api/channels/discover', async (_req: Request, res: Response) => {
+    if (!store.botToken) {
+      res.status(400).json({ ok: false, error: 'Configure your Telegram Bot Token first.' });
+      return;
+    }
+    try {
+      const updatesRes = await telegramApi('getUpdates', {
+        offset: store.lastTelegramUpdateId ? store.lastTelegramUpdateId + 1 : undefined,
+        limit: 100,
+        timeout: 0,
+        allowed_updates: ['my_chat_member'],
+      });
+      const updates = (updatesRes.result || []) as Array<{
+        update_id: number;
+        my_chat_member?: {
+          chat: { id: number; title?: string; username?: string; type: string };
+          new_chat_member: { status: string };
+        };
+      }>;
+
+      let added = 0;
+      let removed = 0;
+      for (const upd of updates) {
+        store.lastTelegramUpdateId = Math.max(store.lastTelegramUpdateId || 0, upd.update_id);
+        const event = upd.my_chat_member;
+        if (!event) continue;
+        const { chat, new_chat_member } = event;
+        if (!['channel', 'group', 'supergroup'].includes(chat.type)) continue;
+
+        const chatIdStr = chat.username ? `@${chat.username}` : String(chat.id);
+        const numericIdStr = String(chat.id);
+        const existing = store.channels.find(
+          (c) => c.chatId === numericIdStr || c.chatId === chatIdStr
+        );
+
+        if (new_chat_member.status === 'administrator' || new_chat_member.status === 'creator') {
+          let memberCount = existing?.memberCount || 0;
+          try {
+            const countRes = await telegramApi('getChatMemberCount', { chat_id: chat.id });
+            memberCount = Number(countRes.result || memberCount);
+          } catch {
+            // ignore count failure
+          }
+
+          if (existing) {
+            existing.name = chat.title || existing.name;
+            existing.adminStatus = 'admin';
+            existing.enabled = true;
+            existing.autoPost = true;
+            existing.autoDetected = true;
+            existing.memberCount = memberCount;
+            existing.lastVerifiedAt = formatBdtNow();
+          } else {
+            store.channels.unshift({
+              id: `ch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              name: chat.title || chatIdStr,
+              chatId: numericIdStr,
+              inviteLink: chat.username ? `https://t.me/${chat.username}` : '',
+              kind: chat.type === 'supergroup' ? 'supergroup' : chat.type === 'group' ? 'group' : 'channel',
+              role: 'source',
+              enabled: true,
+              autoPost: true,
+              feedFilter: 'all',
+              categoryFilter: 'all',
+              attachGrowthPromo: true,
+              memberCount,
+              initialMemberCount: memberCount,
+              lastVerifiedAt: formatBdtNow(),
+              verifiedTitle: chat.title || undefined,
+              postsSent: 0,
+              autoDetected: true,
+              adminStatus: 'admin',
+            });
+            added += 1;
+          }
+        } else if (['left', 'kicked', 'restricted', 'member'].includes(new_chat_member.status)) {
+          if (existing) {
+            existing.adminStatus = 'removed';
+            existing.autoPost = false;
+            existing.enabled = false;
+            removed += 1;
+          }
+        }
+      }
+
+      saveStore(store);
+      res.json({ ok: true, added, removed, scanned: updates.length, snapshot: toSnapshot() });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Discovery failed';
+      const friendly = /conflict/i.test(msg)
+        ? 'Python bot.py is already polling Telegram updates with this token; bot.py will auto-detect new Admin channels automatically.'
+        : msg;
+      res.status(400).json({ ok: false, error: friendly });
     }
   });
 
@@ -1066,10 +1181,16 @@ async function startServer() {
         const count = Number(countRes.result || 0);
         if (!ch.initialMemberCount && count > 0) ch.initialMemberCount = count;
         ch.memberCount = count;
+        ch.adminStatus = 'admin';
         ch.lastVerifiedAt = formatBdtNow();
         synced += 1;
-      } catch {
-        // skip unreachable chats
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : '';
+        if (isTelegramRemovalError(errMsg)) {
+          ch.adminStatus = 'removed';
+          ch.autoPost = false;
+          ch.enabled = false;
+        }
       }
     }
     saveStore(store);

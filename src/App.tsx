@@ -204,6 +204,13 @@ export default function App() {
     if (data.snapshot) setSnapshot(data.snapshot);
   };
 
+  const handleDiscoverChannels = async () => {
+    const res = await fetch('/api/channels/discover', { method: 'POST' });
+    const data = await res.json();
+    if (data.snapshot) setSnapshot(data.snapshot);
+    return { ok: Boolean(data.ok), added: data.added, removed: data.removed, error: data.error };
+  };
+
   const handleSaveGrowthSettings = async (settings: DashboardSnapshot['growth']) => {
     const res = await fetch('/api/growth/settings', {
       method: 'POST',
@@ -380,6 +387,7 @@ export default function App() {
                   onDeleteChannel={handleDeleteChannel}
                   onVerifyChannel={handleVerifyChannel}
                   onSyncAllMembers={handleSyncAllMembers}
+                  onDiscoverChannels={handleDiscoverChannels}
                 />
               )}
 

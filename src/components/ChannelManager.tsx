@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { CheckCircle2, Plus, RefreshCw, ShieldCheck, Trash2, Users } from 'lucide-react';
+import { CheckCircle2, Plus, Radar, RefreshCw, ShieldCheck, Trash2, Users } from 'lucide-react';
 import type { ChannelConfig, ChannelRole, ChatKind, FeedFilterMode } from '../types';
 
 interface ChannelManagerProps {
@@ -10,6 +10,7 @@ interface ChannelManagerProps {
   onDeleteChannel: (id: string) => Promise<void>;
   onVerifyChannel: (id: string) => Promise<{ ok: boolean; error?: string }>;
   onSyncAllMembers: () => Promise<void>;
+  onDiscoverChannels: () => Promise<{ ok: boolean; added?: number; removed?: number; error?: string }>;
 }
 
 export function ChannelManager({
@@ -20,6 +21,7 @@ export function ChannelManager({
   onDeleteChannel,
   onVerifyChannel,
   onSyncAllMembers,
+  onDiscoverChannels,
 }: ChannelManagerProps) {
   const [name, setName] = useState('');
   const [chatId, setChatId] = useState('');
@@ -30,6 +32,7 @@ export function ChannelManager({
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [adding, setAdding] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [discovering, setDiscovering] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const handleCreate = async (e: React.FormEvent) => {
@@ -82,6 +85,24 @@ export function ChannelManager({
     }
   };
 
+  const handleDiscover = async () => {
+    setDiscovering(true);
+    setStatusMsg(null);
+    try {
+      const res = await onDiscoverChannels();
+      if (res.ok) {
+        setStatusMsg({
+          ok: true,
+          text: `Scan complete: ${res.added || 0} new admin channel(s) detected, ${res.removed || 0} removed.`,
+        });
+      } else {
+        setStatusMsg({ ok: false, text: res.error || 'Could not scan Telegram updates.' });
+      }
+    } finally {
+      setDiscovering(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Add Channel / Group Form */}
@@ -90,18 +111,29 @@ export function ChannelManager({
           <div>
             <h2 className="font-display text-base font-semibold text-slate-900">Add Channel or Group</h2>
             <p className="text-xs text-slate-500">
-              Add your Telegram bot as Administrator in the channel/group first, then register its @username or -100... chat ID.
+              Promote your bot as Administrator in any channel/group to auto-detect it, or register an @username / -100... chat ID manually.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={handleSyncAll}
-            disabled={syncing || !hasBotToken || channels.length === 0}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 self-start"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-            Sync Member Counts
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0 self-start">
+            <button
+              type="button"
+              onClick={handleDiscover}
+              disabled={discovering || !hasBotToken}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 rounded-lg hover:bg-teal-100 disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <Radar className={`w-3.5 h-3.5 ${discovering ? 'animate-spin' : ''}`} />
+              {discovering ? 'Scanning...' : 'Scan Admin Channels'}
+            </button>
+            <button
+              type="button"
+              onClick={handleSyncAll}
+              disabled={syncing || !hasBotToken || channels.length === 0}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+              Sync Member Counts
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
@@ -244,6 +276,10 @@ export function ChannelManager({
                       </div>
                       <div className="font-mono text-[11px] text-slate-500">
                         {ch.chatId} · {ch.kind}
+                        {ch.autoDetected && ' · Auto-Detected'}
+                        {ch.adminStatus === 'removed' && (
+                          <span className="text-red-600 font-sans font-medium"> · Admin Removed</span>
+                        )}
                       </div>
                     </td>
                     <td className="py-3 px-3 text-slate-600 capitalize">

@@ -45,6 +45,8 @@ export interface ChannelConfig {
   lastVerifiedAt?: string;
   verifiedTitle?: string;
   postsSent: number;
+  autoDetected?: boolean;
+  adminStatus?: 'admin' | 'removed' | 'unknown';
 }
 
 export interface GrowthSettings {

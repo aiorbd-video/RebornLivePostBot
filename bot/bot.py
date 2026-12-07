@@ -11,11 +11,13 @@ import httpx
 import pytz
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import ChatMember, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
+from telegram.error import Forbidden
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
+    ChatMemberHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -47,7 +49,8 @@ STATE_FILE = Path(__file__).parent / "bot_state.json"
 
 def default_state() -> Dict[str, Any]:
     return {
-        "auto_post": True,
+        # Safe default: stay paused until admin explicitly enables via /autopost on or Admin button
+        "auto_post": os.getenv("AUTO_POST_DEFAULT", "false").lower() in ("true", "1", "yes"),
         "rss_all_url": RSS_ALL_URL,
         "channels": [],
         "posted": {},  # guid -> {"status": "upcoming"|"live", "posted_at": iso}
@@ -270,6 +273,14 @@ async def send_match_to_chat(bot: Any, chat_id: str, match: Dict[str, Any], chan
         STATE["total_posts_sent"] = STATE.get("total_posts_sent", 0) + 1
         save_state(STATE)
         return True
+    except Forbidden as exc:
+        logger.warning("Bot removed or lacks admin rights in %s: %s", chat_id, exc)
+        for ch in STATE.get("channels", []):
+            if str(ch.get("chat_id")) == str(chat_id):
+                ch["admin_active"] = False
+                ch["auto_post"] = False
+        save_state(STATE)
+        return False
     except Exception as exc:
         logger.error("Failed to send to %s: %s", chat_id, exc)
         return False
@@ -423,16 +434,21 @@ async def cmd_addchannel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     channels.append({
         "chat_id": str(chat_id),
         "title": title,
+        "chat_type": getattr(chat, "type", "channel"),
         "status_filter": status_filter,
         "category_filter": category_filter,
         "attach_growth": True,
+        "auto_post": True,
+        "admin_active": True,
+        "auto_detected": False,
         "members": count,
     })
     STATE["channels"] = channels
     save_state(STATE)
     await update.message.reply_text(
         f"✅ Added <b>{html.escape(title)}</b> (<code>{html.escape(chat_id)}</code>)\n"
-        f"Members: <b>{count:,}</b> · Filter: {status_filter} / {category_filter}",
+        f"Members: <b>{count:,}</b> · Filter: {status_filter} / {category_filter}\n"
+        f"Global Auto-Post: <b>{'ON' if STATE.get('auto_post') else 'OFF (run /autopost on to start)'}</b>",
         parse_mode=ParseMode.HTML,
     )
 
@@ -451,12 +467,22 @@ async def cmd_channels(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
     channels = STATE.get("channels", [])
     if not channels:
-        await update.message.reply_text("No channels configured yet. Use <code>/addchannel @username</code>", parse_mode=ParseMode.HTML)
+        await update.message.reply_text(
+            "No channels detected yet.\n\nJust add this bot as <b>Administrator</b> in any channel or group, "
+            "or run <code>/addchannel @username</code>.",
+            parse_mode=ParseMode.HTML,
+        )
         return
-    lines = ["<b>Managed Channels & Groups</b>\n"]
+    lines = [
+        f"<b>Managed Channels & Groups</b> (Global Auto-Post: <b>{'ON' if STATE.get('auto_post') else 'OFF'}</b>)\n"
+    ]
     for ch in channels:
+        admin_flag = "✅ Admin Active" if ch.get("admin_active", True) else "⛔ Admin Removed"
+        post_flag = "Auto-Post ON" if ch.get("auto_post", True) else "Paused"
+        origin_flag = "Auto-Detected" if ch.get("auto_detected") else "Manual"
         lines.append(
-            f"• <b>{html.escape(ch['title'])}</b> (<code>{html.escape(ch['chat_id'])}</code>)\n"
+            f"• <b>{html.escape(ch['title'])}</b> (<code>{html.escape(str(ch['chat_id']))}</code>)\n"
+            f"  {admin_flag} · {post_flag} · {origin_flag}\n"
             f"  Members: {ch.get('members', 0):,} · Feed: {ch['status_filter']} / {ch['category_filter']}"
         )
     await update.message.reply_text("\n\n".join(lines), parse_mode=ParseMode.HTML)
@@ -476,6 +502,8 @@ async def cmd_post(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     sent = 0
     for ch in STATE.get("channels", []):
+        if not ch.get("admin_active", True):
+            continue
         if await send_match_to_chat(context.bot, ch["chat_id"], target_match, ch):
             sent += 1
     await update.message.reply_text(f"Posted <b>{html.escape(target_match['title'])}</b> to {sent} channel(s).", parse_mode=ParseMode.HTML)
@@ -488,6 +516,8 @@ async def cmd_postlive(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     sent = 0
     for match in matches:
         for ch in STATE.get("channels", []):
+            if not ch.get("admin_active", True):
+                continue
             if await send_match_to_chat(context.bot, ch["chat_id"], match, ch):
                 sent += 1
     await update.message.reply_text(f"Broadcasted {len(matches)} live match(es) across channels ({sent} deliveries).")
@@ -574,29 +604,146 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.message.reply_text(format_match_list(matches, "⚽ Football Matches"), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
     elif data.startswith("admin:") and is_admin(query.from_user.id):
         if data == "admin:toggle_auto":
-            STATE["auto_post"] = not STATE.get("auto_post", True)
+            STATE["auto_post"] = not STATE.get("auto_post", False)
             save_state(STATE)
             await query.message.reply_text(f"Auto-post is now <b>{'ON' if STATE['auto_post'] else 'OFF'}</b>.", parse_mode=ParseMode.HTML)
+        elif data == "admin:autopost_on":
+            STATE["auto_post"] = True
+            save_state(STATE)
+            active_cnt = sum(1 for c in STATE.get("channels", []) if c.get("admin_active", True) and c.get("auto_post", True))
+            await query.message.reply_text(
+                f"✅ <b>Auto-Post Enabled</b> across {active_cnt} active admin channel(s).",
+                parse_mode=ParseMode.HTML,
+            )
+        elif data.startswith("admin:pause_ch:"):
+            target_id = data.split("admin:pause_ch:", 1)[1]
+            for ch in STATE.get("channels", []):
+                if str(ch.get("chat_id")) == target_id:
+                    ch["auto_post"] = False
+            save_state(STATE)
+            await query.message.reply_text(f"⏸ Paused auto-posting for <code>{html.escape(target_id)}</code>.", parse_mode=ParseMode.HTML)
+        elif data.startswith("admin:resume_ch:"):
+            target_id = data.split("admin:resume_ch:", 1)[1]
+            for ch in STATE.get("channels", []):
+                if str(ch.get("chat_id")) == target_id:
+                    ch["auto_post"] = True
+            save_state(STATE)
+            await query.message.reply_text(f"▶️ Resumed auto-posting for <code>{html.escape(target_id)}</code>.", parse_mode=ParseMode.HTML)
         elif data == "admin:postlive":
             matches = [m for m in await fetch_rss_matches(RSS_LIVE_URL) if m["status"] == "live"]
             sent = 0
             for match in matches:
                 for ch in STATE.get("channels", []):
+                    if not ch.get("admin_active", True):
+                        continue
                     if await send_match_to_chat(context.bot, ch["chat_id"], match, ch):
                         sent += 1
             await query.message.reply_text(f"Sent {len(matches)} live matches ({sent} deliveries).")
         elif data == "admin:channels":
-            lines = [f"• {c['title']} ({c['chat_id']}) — {c.get('members', 0):,} members" for c in STATE.get("channels", [])]
+            lines = [
+                f"• {c['title']} ({c['chat_id']}) — {c.get('members', 0):,} members "
+                f"[{'Admin' if c.get('admin_active', True) else 'Removed'} / {'ON' if c.get('auto_post', True) else 'Paused'}]"
+                for c in STATE.get("channels", [])
+            ]
             await query.message.reply_text("\n".join(lines) if lines else "No channels configured.")
         elif data == "admin:stats":
             total_members = sum(c.get("members", 0) for c in STATE.get("channels", []))
             await query.message.reply_text(f"Channels: {len(STATE.get('channels', []))} | Reach: {total_members:,} | Posts: {STATE.get('total_posts_sent', 0)}")
 
 
-async def rss_autopost_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not STATE.get("auto_post", True):
+async def handle_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Auto-detect when the bot is promoted to Admin or removed/demoted in any channel or group."""
+    event = update.my_chat_member
+    if not event:
         return
-    channels = STATE.get("channels", [])
+    chat = event.chat
+    if chat.type not in ("channel", "group", "supergroup"):
+        return
+
+    new_status = event.new_chat_member.status
+    chat_id_str = str(chat.id)
+    title = chat.title or (f"@{chat.username}" if chat.username else chat_id_str)
+    channels: List[Dict[str, Any]] = STATE.setdefault("channels", [])
+    existing = next((c for c in channels if str(c.get("chat_id")) == chat_id_str), None)
+
+    if new_status == ChatMember.ADMINISTRATOR:
+        member_count = 0
+        try:
+            member_count = await context.bot.get_chat_member_count(chat.id)
+        except Exception:
+            pass
+
+        if existing:
+            existing["title"] = title
+            existing["chat_type"] = chat.type
+            existing["admin_active"] = True
+            existing["auto_post"] = True
+            existing["members"] = member_count or existing.get("members", 0)
+            existing["auto_detected"] = True
+        else:
+            channels.append({
+                "chat_id": chat_id_str,
+                "username": f"@{chat.username}" if chat.username else "",
+                "title": title,
+                "chat_type": chat.type,
+                "status_filter": "all",
+                "category_filter": "all",
+                "attach_growth": True,
+                "auto_post": True,
+                "admin_active": True,
+                "auto_detected": True,
+                "members": member_count,
+                "detected_at": datetime.now(BDT_TZ).isoformat(),
+            })
+        save_state(STATE)
+        logger.info("Auto-detected Admin promotion in %s (%s)", title, chat_id_str)
+
+        auto_state = "ON (posts will start automatically)" if STATE.get("auto_post") else "PAUSED (safe mode — send /autopost on to start)"
+        keyboard = [
+            [InlineKeyboardButton("▶️ Turn Global Auto-Post ON", callback_data="admin:autopost_on")],
+            [InlineKeyboardButton("⏸ Pause Only This Channel", callback_data=f"admin:pause_ch:{chat_id_str}")],
+        ]
+        for admin_id in ADMIN_IDS:
+            try:
+                await context.bot.send_message(
+                    chat_id=admin_id,
+                    text=(
+                        f"✅ <b>New Admin Channel Detected!</b>\n\n"
+                        f"📺 <b>{html.escape(title)}</b> (<code>{html.escape(chat_id_str)}</code>)\n"
+                        f"👥 Members: <b>{member_count:,}</b>\n"
+                        f"⚙️ Auto-Post Status: <b>{auto_state}</b>"
+                    ),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=InlineKeyboardMarkup(keyboard),
+                )
+            except Exception as exc:
+                logger.warning("Could not notify admin %s: %s", admin_id, exc)
+
+    elif new_status in (ChatMember.LEFT, ChatMember.BANNED, ChatMember.RESTRICTED, ChatMember.MEMBER):
+        if existing:
+            existing["admin_active"] = False
+            existing["auto_post"] = False
+            save_state(STATE)
+            logger.info("Bot removed/demoted from %s (%s); posting stopped.", title, chat_id_str)
+            for admin_id in ADMIN_IDS:
+                try:
+                    await context.bot.send_message(
+                        chat_id=admin_id,
+                        text=(
+                            f"⛔ <b>Admin Access Removed — Posting Stopped</b>\n\n"
+                            f"📺 <b>{html.escape(title)}</b> (<code>{html.escape(chat_id_str)}</code>)\n"
+                            f"Auto-posting to this chat has been automatically disabled."
+                        ),
+                        parse_mode=ParseMode.HTML,
+                    )
+                except Exception:
+                    pass
+
+
+async def rss_autopost_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not STATE.get("auto_post", False):
+        return
+    channels = [c for c in STATE.get("channels", []) if c.get("admin_active", True) and c.get("auto_post", True)]
     if not channels:
         return
     try:
@@ -646,6 +793,7 @@ def main() -> None:
         raise RuntimeError("BOT_TOKEN is missing. Set BOT_TOKEN in .env before starting bot.py")
 
     app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(ChatMemberHandler(handle_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("live", cmd_live))
@@ -666,7 +814,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(handle_callback))
 
     app.job_queue.run_repeating(rss_autopost_job, interval=POLL_INTERVAL, first=10)
-    logger.info("RebornLive Telegram Bot started (poll interval: %ss)", POLL_INTERVAL)
+    logger.info("RebornLive Telegram Bot started (poll interval: %ss | auto_post=%s)", POLL_INTERVAL, STATE.get("auto_post"))
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 

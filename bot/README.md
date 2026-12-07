@@ -12,11 +12,14 @@ A full-featured async Python Telegram bot built with `python-telegram-bot` v21+ 
    ```bash
    cp .env.example .env
    ```
-3. Add your bot as **Administrator** to every Telegram channel or group you want to manage (with permission to post messages and pin messages).
-4. Start the bot:
+3. Start the bot:
    ```bash
    python bot.py
    ```
+4. Add your bot as **Administrator** to any Telegram channel or group (with permission to post and pin messages).
+   - The bot automatically detects the promotion via `my_chat_member`, adds the channel to its list, and notifies you.
+   - For safety, auto-posting starts **PAUSED** (`OFF`) until you send `/autopost on` (or tap the button in the admin notification).
+   - If the bot is ever removed or demoted from Admin in a channel, it automatically stops posting to that channel.
 
 ## Commands
 
