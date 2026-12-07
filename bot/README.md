@@ -26,8 +26,10 @@ A full-featured async Python Telegram bot built with `python-telegram-bot` v21+ 
 
 ### User & Channel Owner Commands
 - `/start` — Open interactive match menu, reply keyboard & Add-to-Channel button
+- `/postmychannel` — Post any match card, all live matches, or custom posts directly to your own channel
 - `/addtochannel` — One-tap link for any user to add the bot as Admin to their channel or group
-- `/mychannels` — Manage your connected channels (filter Cricket/Football/Live-Only or pause/resume)
+- `/linkchannel <@username or chat_id>` — Link an existing channel where you & the bot are Admin
+- `/mychannels` — Manage your connected channels (post matches, filter Cricket/Football/Live-Only, or pause/resume)
 - `/live` — Show all currently LIVE NOW matches
 - `/upcoming` — Show all UPCOMING matches with BDT time
 - `/ended` — Show recently ended matches

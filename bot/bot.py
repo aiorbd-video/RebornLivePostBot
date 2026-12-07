@@ -613,8 +613,8 @@ def build_reply_keyboard(user_id: Optional[int]) -> ReplyKeyboardMarkup:
     else:
         rows = [
             [KeyboardButton("🔴 Live"), KeyboardButton("⏰ Upcoming"), KeyboardButton("🏁 Ended")],
-            [KeyboardButton("🏏 Cricket"), KeyboardButton("⚽ Football")],
-            [KeyboardButton("➕ Add to Channel"), KeyboardButton("📺 My Channels")],
+            [KeyboardButton("📢 Post to My Channel"), KeyboardButton("📺 My Channels")],
+            [KeyboardButton("🏏 Cricket"), KeyboardButton("⚽ Football"), KeyboardButton("➕ Add to Channel")],
         ]
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
@@ -632,14 +632,15 @@ def build_main_menu_markup(bot_username: str, user_id: Optional[int]) -> InlineK
             InlineKeyboardButton("⚽ Football", callback_data="menu:football"),
         ],
         [
+            InlineKeyboardButton("📢 Post to My Channel", callback_data="user:post_menu"),
+            InlineKeyboardButton("📺 My Connected Channels", callback_data="user:mychannels"),
+        ],
+        [
             InlineKeyboardButton(
                 "➕ Add Bot to Your Channel",
                 url=f"https://t.me/{uname}?startchannel&admin=post_messages+edit_messages+delete_messages+pin_messages",
             ),
-        ],
-        [
-            InlineKeyboardButton("📺 My Connected Channels", callback_data="user:mychannels"),
-            InlineKeyboardButton("➕ Channel Guide", callback_data="user:addchannel_guide"),
+            InlineKeyboardButton("🔗 Link @Channel", callback_data="user:link_channel"),
         ],
     ]
     if is_admin(user_id):
@@ -652,7 +653,7 @@ def MAIN_MENU_TEXT() -> str:
         "<b>RebornLive Match & Auto-Post Bot</b>\n\n"
         "• Check live, upcoming & ended matches in BDT\n"
         "• Search any team or tournament: <code>/search Bangladesh</code>\n"
-        "• Add this bot as Admin to your own channel or group to receive automatic live match cards!"
+        "• Connect your own channel or group to auto-post or manually publish matches & custom posts!"
     )
 
 
@@ -679,7 +680,8 @@ def build_add_to_channel_keyboard(bot_username: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📢 Add Bot to My Channel (Admin)", url=channel_url)],
         [InlineKeyboardButton("👥 Add Bot to My Group (Admin)", url=group_url)],
-        [InlineKeyboardButton("📺 Manage My Connected Channels", callback_data="user:mychannels")],
+        [InlineKeyboardButton("🔗 Link Existing @Channel Manually", callback_data="user:link_channel")],
+        [InlineKeyboardButton("📺 Manage & Post to My Channels", callback_data="user:mychannels")],
         [InlineKeyboardButton("⬅️ Back to Menu", callback_data="menu:home")],
     ])
 
@@ -688,6 +690,11 @@ def build_user_channel_keyboard(chat_id: str, ch: Dict[str, Any]) -> InlineKeybo
     auto_label = "⏸ Pause Auto-Post" if ch.get("auto_post", True) else "▶️ Resume Auto-Post"
     toggle_cb = f"uch:pause:{chat_id}" if ch.get("auto_post", True) else f"uch:resume:{chat_id}"
     return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🎯 Post Match", callback_data=f"uch:pick_post:{chat_id}"),
+            InlineKeyboardButton("🔴 Post All Live", callback_data=f"uch:postlive:{chat_id}"),
+            InlineKeyboardButton("📝 Custom Post", callback_data=f"uch:custom_post:{chat_id}"),
+        ],
         [
             InlineKeyboardButton("All Matches", callback_data=f"uch:sf:all:{chat_id}"),
             InlineKeyboardButton("Live Only", callback_data=f"uch:sf:live:{chat_id}"),
@@ -699,7 +706,7 @@ def build_user_channel_keyboard(chat_id: str, ch: Dict[str, Any]) -> InlineKeybo
             InlineKeyboardButton("Football", callback_data=f"uch:cf:football:{chat_id}"),
         ],
         [
-            InlineKeyboardButton("📢 Send Test Post", callback_data=f"uch:test:{chat_id}"),
+            InlineKeyboardButton("📢 Test Post", callback_data=f"uch:test:{chat_id}"),
             InlineKeyboardButton(auto_label, callback_data=toggle_cb),
         ],
         [
@@ -777,33 +784,169 @@ async def cmd_addtochannel(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     )
 
 
+def _user_channel_card_text(ch: Dict[str, Any], footer: str = "") -> str:
+    admin_flag = "✅ Admin Active" if ch.get("admin_active", True) else "⛔ Admin Removed"
+    perm_flag = "" if ch.get("can_post", True) else " · ⚠️ Need Post Permission"
+    post_flag = "Auto-Post ON" if ch.get("auto_post", True) else "Paused"
+    base = (
+        f"📺 <b>{html.escape(ch['title'])}</b> (<code>{html.escape(str(ch['chat_id']))}</code>)\n"
+        f"Status: {admin_flag}{perm_flag} · {post_flag}\n"
+        f"Members: <b>{ch.get('members', 0):,}</b> · Feed: <code>{ch.get('status_filter', 'all')} / {ch.get('category_filter', 'all')}</code>"
+    )
+    return f"{base}\n{footer}" if footer else base
+
+
 async def send_my_channels_view(target_msg: Any, user_id: int, prefer_edit: bool = False) -> None:
     all_channels = STATE.get("channels", [])
     mine = all_channels if is_admin(user_id) else [c for c in all_channels if c.get("owner_id") == user_id]
     if not mine:
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("➕ Add Bot to Channel", callback_data="user:addchannel_guide")],
+            [InlineKeyboardButton("🔗 Link Already-Added @Channel", callback_data="user:link_channel")],
             [InlineKeyboardButton("⬅️ Back to Menu", callback_data="menu:home")],
         ])
         await safe_edit_or_reply(
             target_msg,
-            "You haven't connected any channels yet.\n\nUse the button below to add this bot as Admin to your channel or group!",
+            "You haven't connected any channels yet.\n\n"
+            "Add this bot as Admin to your channel or tap <b>🔗 Link Already-Added @Channel</b> if the bot is already an Admin there!",
             reply_markup=kb,
             prefer_edit=prefer_edit,
         )
         return
     for idx, ch in enumerate(mine[:10]):
-        admin_flag = "✅ Admin Active" if ch.get("admin_active", True) else "⛔ Admin Removed"
-        perm_flag = "" if ch.get("can_post", True) else " · ⚠️ Need Post Permission"
-        post_flag = "Auto-Post ON" if ch.get("auto_post", True) else "Paused"
         await safe_edit_or_reply(
             target_msg,
-            f"📺 <b>{html.escape(ch['title'])}</b> (<code>{html.escape(str(ch['chat_id']))}</code>)\n"
-            f"Status: {admin_flag}{perm_flag} · {post_flag}\n"
-            f"Members: <b>{ch.get('members', 0):,}</b> · Feed: <code>{ch.get('status_filter', 'all')} / {ch.get('category_filter', 'all')}</code>",
+            _user_channel_card_text(ch),
             reply_markup=build_user_channel_keyboard(str(ch["chat_id"]), ch),
             prefer_edit=(prefer_edit and idx == 0),
         )
+
+
+async def send_user_post_menu_view(target_msg: Any, user_id: int, prefer_edit: bool = False) -> None:
+    all_channels = STATE.get("channels", [])
+    mine = [c for c in all_channels if is_admin(user_id) or c.get("owner_id") == user_id]
+    if not mine:
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("➕ Add Bot to Channel", callback_data="user:addchannel_guide")],
+            [InlineKeyboardButton("🔗 Link @Channel", callback_data="user:link_channel")],
+            [InlineKeyboardButton("⬅️ Back to Menu", callback_data="menu:home")],
+        ])
+        await safe_edit_or_reply(
+            target_msg,
+            "<b>📢 Post to My Channel</b>\n\n"
+            "No connected channel found for your account yet.\n"
+            "Add this bot as Admin to your channel (or link your existing channel with <b>🔗 Link @Channel</b>) to post matches & custom messages!",
+            reply_markup=kb,
+            prefer_edit=prefer_edit,
+        )
+        return
+    if len(mine) == 1:
+        ch = mine[0]
+        await safe_edit_or_reply(
+            target_msg,
+            _user_channel_card_text(ch, "👇 Choose <b>🎯 Post Match</b>, <b>🔴 Post All Live</b>, or <b>📝 Custom Post</b> below:"),
+            reply_markup=build_user_channel_keyboard(str(ch["chat_id"]), ch),
+            prefer_edit=prefer_edit,
+        )
+        return
+    rows = []
+    for ch in mine[:10]:
+        badge = "✅" if ch.get("admin_active", True) else "⛔"
+        rows.append([InlineKeyboardButton(f"{badge} {ch['title'][:36]}", callback_data=f"uch:view:{ch['chat_id']}")])
+    rows.append([InlineKeyboardButton("🔗 Link Another @Channel", callback_data="user:link_channel")])
+    rows.append([InlineKeyboardButton("⬅️ Back to Menu", callback_data="menu:home")])
+    await safe_edit_or_reply(
+        target_msg,
+        "<b>📢 Post to My Channel</b>\n\nSelect one of your connected channels to post matches or custom content:",
+        reply_markup=InlineKeyboardMarkup(rows),
+        prefer_edit=prefer_edit,
+    )
+
+
+async def _link_user_channel(bot: Any, user_id: int, user_name: str, chat_ref: str) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    try:
+        chat = await bot.get_chat(chat_ref)
+    except Exception as exc:
+        return False, f"Could not access <code>{html.escape(chat_ref)}</code>: {html.escape(str(exc))}", None
+
+    if getattr(chat, "type", "") not in ("channel", "group", "supergroup"):
+        return False, "Only Telegram channels, groups, or supergroups can be linked.", None
+
+    if not is_admin(user_id):
+        try:
+            user_member = await bot.get_chat_member(chat.id, user_id)
+            if user_member.status not in (ChatMember.ADMINISTRATOR, ChatMember.OWNER):
+                return False, "Only Administrators or the Owner of this channel/group can link it.", None
+        except Exception as exc:
+            return False, f"Could not verify your Admin role in this chat: {html.escape(str(exc))}", None
+
+    try:
+        me_member = await bot.get_chat_member(chat.id, bot.id)
+        is_bot_admin = me_member.status in (ChatMember.ADMINISTRATOR, ChatMember.OWNER)
+        can_post = (
+            getattr(me_member, "can_post_messages", True) is not False
+            if chat.type == "channel"
+            else getattr(me_member, "can_send_messages", True) is not False
+        )
+    except Exception as exc:
+        return False, f"Bot is not in this channel/group yet: {html.escape(str(exc))}", None
+
+    if not is_bot_admin:
+        return False, "Please promote this bot as <b>Administrator</b> in that channel/group first (with Post Messages ON).", None
+
+    count = 0
+    try:
+        count = await bot.get_chat_member_count(chat.id)
+    except Exception:
+        pass
+
+    resolved_id = str(chat.id)
+    uname_tag = f"@{chat.username}".lower() if getattr(chat, "username", None) else ""
+    channels: List[Dict[str, Any]] = STATE.setdefault("channels", [])
+    existing = next(
+        (
+            c for c in channels
+            if str(c.get("chat_id")) in (resolved_id, chat_ref)
+            or (uname_tag and str(c.get("username", "")).lower() == uname_tag)
+        ),
+        None,
+    )
+
+    if existing:
+        if existing.get("owner_id") and existing["owner_id"] != user_id and not is_admin(user_id) and not is_admin(existing.get("owner_id")):
+            return False, "This channel is already linked to another owner.", None
+        existing["chat_id"] = resolved_id
+        if uname_tag:
+            existing["username"] = f"@{chat.username}"
+        existing["title"] = chat.title or chat_ref
+        existing["chat_type"] = chat.type
+        existing["admin_active"] = True
+        existing["can_post"] = can_post
+        existing["members"] = count or existing.get("members", 0)
+        existing["owner_id"] = user_id
+        existing["owner_name"] = user_name
+        ch_obj = existing
+    else:
+        ch_obj = {
+            "chat_id": resolved_id,
+            "username": f"@{chat.username}" if getattr(chat, "username", None) else (chat_ref if chat_ref.startswith("@") else ""),
+            "title": chat.title or chat_ref,
+            "chat_type": chat.type,
+            "status_filter": "all",
+            "category_filter": "all",
+            "attach_growth": True,
+            "auto_post": True,
+            "user_enabled": True,
+            "admin_active": True,
+            "can_post": can_post,
+            "auto_detected": False,
+            "owner_id": user_id,
+            "owner_name": user_name,
+            "members": count,
+        }
+        channels.append(ch_obj)
+    save_state(STATE)
+    return True, "", ch_obj
 
 
 async def cmd_mychannels(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -811,6 +954,48 @@ async def cmd_mychannels(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not update.effective_user:
         return
     await send_my_channels_view(update.message, update.effective_user.id, prefer_edit=False)
+
+
+async def cmd_postmychannel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    track_user(update)
+    if not update.effective_user:
+        return
+    await send_user_post_menu_view(update.message, update.effective_user.id, prefer_edit=False)
+
+
+async def cmd_linkchannel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    track_user(update)
+    if not update.effective_user:
+        return
+    if not context.args:
+        context.user_data["user_link_channel"] = {"step": "awaiting_ref"}
+        await update.message.reply_text(
+            "<b>🔗 Link Your Channel or Group</b>\n\n"
+            "Send your channel username (e.g. <code>@my_sports_channel</code>) or chat ID (e.g. <code>-1001234567890</code>).\n"
+            "Make sure you are Admin/Owner there and this bot is already promoted to Administrator.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Menu", callback_data="menu:home")]]),
+        )
+        return
+    chat_ref = context.args[0].strip()
+    ok, err, ch_obj = await _link_user_channel(
+        context.bot,
+        update.effective_user.id,
+        update.effective_user.full_name or "User",
+        chat_ref,
+    )
+    if not ok or not ch_obj:
+        await update.message.reply_text(
+            f"❌ {err}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Menu", callback_data="menu:home")]]),
+        )
+        return
+    await update.message.reply_text(
+        _user_channel_card_text(ch_obj, "✅ <i>Channel linked! Use the buttons below to post matches or custom messages.</i>"),
+        parse_mode=ParseMode.HTML,
+        reply_markup=build_user_channel_keyboard(str(ch_obj["chat_id"]), ch_obj),
+    )
 
 
 async def cmd_live(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1465,6 +1650,116 @@ async def handle_text_or_media(update: Update, context: ContextTypes.DEFAULT_TYP
     user_id = update.effective_user.id
     text = (update.message.text or "").strip()
 
+    # User Link @Channel Wizard
+    ulink = context.user_data.get("user_link_channel")
+    if ulink and ulink.get("step") == "awaiting_ref" and text:
+        context.user_data.pop("user_link_channel", None)
+        chat_ref = text.split()[0].strip()
+        ok, err, ch_obj = await _link_user_channel(
+            context.bot,
+            user_id,
+            update.effective_user.full_name or "User",
+            chat_ref,
+        )
+        if not ok or not ch_obj:
+            await update.message.reply_text(
+                f"❌ {err}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔄 Try Again", callback_data="user:link_channel")],
+                    [InlineKeyboardButton("⬅️ Back to Menu", callback_data="menu:home")],
+                ]),
+            )
+            return
+        await update.message.reply_text(
+            _user_channel_card_text(ch_obj, "✅ <i>Channel linked! Post matches or custom messages below:</i>"),
+            parse_mode=ParseMode.HTML,
+            reply_markup=build_user_channel_keyboard(str(ch_obj["chat_id"]), ch_obj),
+        )
+        return
+
+    # User Custom Post Wizard (post directly to user's own connected channel)
+    upost = context.user_data.get("user_custom_post")
+    if upost and upost.get("step") == "awaiting_content":
+        target_id = str(upost.get("chat_id", ""))
+        ch = next((c for c in STATE.get("channels", []) if str(c.get("chat_id")) == target_id), None)
+        if not ch or (not is_admin(user_id) and ch.get("owner_id") != user_id):
+            context.user_data.pop("user_custom_post", None)
+            await update.message.reply_text(
+                "⚠️ Permission denied or channel not found.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Menu", callback_data="menu:home")]]),
+            )
+            return
+
+        raw_caption = update.message.caption_html or update.message.text_html or text or ""
+        btn_text = None
+        btn_url = None
+        cleaned_lines = []
+        for line in raw_caption.splitlines():
+            if line.strip().upper().startswith("BTN:") and "|" in line:
+                btn_part = line.strip()[4:].strip()
+                lbl, url = [p.strip() for p in btn_part.split("|", 1)]
+                if lbl and _is_valid_http_url(url):
+                    btn_text, btn_url = lbl, url
+                    continue
+            cleaned_lines.append(line)
+
+        context.user_data.pop("user_custom_post", None)
+        post_text = "\n".join(cleaned_lines).strip()
+        photo_id = update.message.photo[-1].file_id if update.message.photo else None
+        video_id = update.message.video.file_id if update.message.video else None
+        markup = (
+            InlineKeyboardMarkup([[InlineKeyboardButton(btn_text, url=btn_url)]])
+            if btn_text and btn_url
+            else None
+        )
+        prog = await update.message.reply_text(
+            f"⏳ <b>Running:</b> Posting to <b>{html.escape(ch['title'])}</b>...",
+            parse_mode=ParseMode.HTML,
+        )
+        try:
+            if photo_id:
+                await context.bot.send_photo(
+                    chat_id=ch["chat_id"],
+                    photo=photo_id,
+                    caption=post_text[:1024],
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
+                )
+            elif video_id:
+                await context.bot.send_video(
+                    chat_id=ch["chat_id"],
+                    video=video_id,
+                    caption=post_text[:1024],
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
+                )
+            else:
+                await context.bot.send_message(
+                    chat_id=ch["chat_id"],
+                    text=post_text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
+                    disable_web_page_preview=False,
+                )
+            STATE["total_posts_sent"] = STATE.get("total_posts_sent", 0) + 1
+            save_state(STATE)
+            await prog.edit_text(
+                f"✅ <b>Posted!</b> Delivered to <b>{html.escape(ch['title'])}</b>.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("📝 Post Another", callback_data=f"uch:custom_post:{target_id}")],
+                    [InlineKeyboardButton("⬅️ Back to Channel", callback_data=f"uch:view:{target_id}")],
+                ]),
+            )
+        except Exception as exc:
+            await prog.edit_text(
+                f"❌ <b>Failed to post:</b> <code>{html.escape(str(exc)[:140])}</code>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Channel", callback_data=f"uch:view:{target_id}")]]),
+            )
+        return
+
     # Quick Channel Post wizard (direct text/photo/video -> channels)
     qpost = context.user_data.get("quick_post_wizard")
     if is_admin(user_id) and qpost and qpost.get("step") == "awaiting_content":
@@ -1568,6 +1863,8 @@ async def handle_text_or_media(update: Update, context: ContextTypes.DEFAULT_TYP
         await cmd_category(update, context, "football")
     elif text == "➕ Add to Channel":
         await cmd_addtochannel(update, context)
+    elif text == "📢 Post to My Channel":
+        await cmd_postmychannel(update, context)
     elif text == "📺 My Channels":
         await cmd_mychannels(update, context)
     elif text == "📣 Broadcast Ad" and is_admin(user_id):
@@ -1597,6 +1894,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     bot_username = context.bot.username or "RebornLiveBot"
 
     if data == "menu:home":
+        context.user_data.pop("user_custom_post", None)
+        context.user_data.pop("user_link_channel", None)
         await query.answer()
         await safe_edit_or_reply(
             query.message,
@@ -1608,7 +1907,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if data.startswith("menu:"):
         await query.answer("⏳ Fetching latest matches...")
-    elif data in ("admin:postlive", "bc:send") or data.startswith("admin:pick_m:") or data.startswith("uch:test:"):
+    elif (
+        data in ("admin:postlive", "bc:send")
+        or data.startswith(("admin:pick_m:", "uch:test:", "uch:postlive:", "uch:pick_m:"))
+    ):
         await query.answer("⏳ Running...")
     elif data.startswith(("uch:", "admin:", "bc:", "user:")):
         await query.answer("⏳ Processing...")
@@ -1667,12 +1969,177 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
     elif data == "user:mychannels":
         await send_my_channels_view(query.message, user_id, prefer_edit=True)
+    elif data == "user:post_menu":
+        await send_user_post_menu_view(query.message, user_id, prefer_edit=True)
+    elif data == "user:link_channel":
+        context.user_data["user_link_channel"] = {"step": "awaiting_ref"}
+        await safe_edit_or_reply(
+            query.message,
+            "<b>🔗 Link Your Channel or Group</b>\n\n"
+            "Send your channel username (e.g. <code>@my_sports_channel</code>) or chat ID (e.g. <code>-1001234567890</code>) right here.\n\n"
+            "<i>Note: You must be an Admin/Owner of that channel, and this bot must already be promoted as Administrator with Post Messages ON.</i>",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Menu", callback_data="menu:home")]]),
+            prefer_edit=True,
+        )
 
-    # User self-service channel settings
+    # User self-service channel settings & posting to their own channel
     elif data.startswith("uch:"):
         parts = data.split(":")
         action = parts[1]
-        if action in ("sf", "cf") and len(parts) >= 4:
+        if action == "view" and len(parts) >= 3:
+            target_id = parts[2]
+            context.user_data.pop("user_custom_post", None)
+            ch = next((c for c in STATE.get("channels", []) if str(c.get("chat_id")) == target_id), None)
+            if not ch or (not is_admin(user_id) and ch.get("owner_id") != user_id):
+                await query.message.reply_text("Permission denied.")
+                return
+            await safe_edit_or_reply(
+                query.message,
+                _user_channel_card_text(ch),
+                reply_markup=build_user_channel_keyboard(target_id, ch),
+                prefer_edit=True,
+            )
+        elif action == "pick_post" and len(parts) >= 3:
+            target_id = parts[2]
+            ch = next((c for c in STATE.get("channels", []) if str(c.get("chat_id")) == target_id), None)
+            if not ch or (not is_admin(user_id) and ch.get("owner_id") != user_id):
+                await query.message.reply_text("Permission denied.")
+                return
+            await safe_edit_or_reply(query.message, "⏳ <b>Loading matches for your channel...</b>", prefer_edit=True)
+            matches = await fetch_rss_matches()
+            if not matches:
+                matches = STATE.get("cached_matches", [])
+            context.user_data[f"uch_matches:{target_id}"] = matches[:10]
+            if not matches:
+                await safe_edit_or_reply(
+                    query.message,
+                    f"ℹ️ No RSS matches loaded right now for <b>{html.escape(ch['title'])}</b>.\n\n"
+                    f"You can still use <b>📝 Custom Post</b> to send your own match post or image!",
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("📝 Custom Post", callback_data=f"uch:custom_post:{target_id}")],
+                        [InlineKeyboardButton("⬅️ Back to Channel", callback_data=f"uch:view:{target_id}")],
+                    ]),
+                    prefer_edit=True,
+                )
+                return
+            rows = []
+            for idx, m in enumerate(matches[:10]):
+                badge = "🔴" if m["status"] == "live" else ("⏰" if m["status"] == "upcoming" else "🏁")
+                rows.append([InlineKeyboardButton(f"{badge} {m['title'][:40]}", callback_data=f"uch:pick_m:{target_id}:{idx}")])
+            rows.append([
+                InlineKeyboardButton("🔄 Refresh", callback_data=f"uch:pick_post:{target_id}"),
+                InlineKeyboardButton("⬅️ Back to Channel", callback_data=f"uch:view:{target_id}"),
+            ])
+            await safe_edit_or_reply(
+                query.message,
+                f"<b>🎯 Post Match to {html.escape(ch['title'])}</b>\n\nTap any match below to send its 1200×675 card straight to your channel:",
+                reply_markup=InlineKeyboardMarkup(rows),
+                prefer_edit=True,
+            )
+        elif action == "pick_m" and len(parts) >= 4:
+            target_id, idx_str = parts[2], parts[3]
+            ch = next((c for c in STATE.get("channels", []) if str(c.get("chat_id")) == target_id), None)
+            if not ch or (not is_admin(user_id) and ch.get("owner_id") != user_id):
+                await query.message.reply_text("Permission denied.")
+                return
+            matches = context.user_data.get(f"uch_matches:{target_id}") or STATE.get("cached_matches") or []
+            if not idx_str.isdigit() or int(idx_str) >= len(matches):
+                await safe_edit_or_reply(
+                    query.message,
+                    "⚠️ Match list expired. Refresh below.",
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("🔄 Reload Matches", callback_data=f"uch:pick_post:{target_id}")],
+                        [InlineKeyboardButton("⬅️ Back to Channel", callback_data=f"uch:view:{target_id}")],
+                    ]),
+                    prefer_edit=True,
+                )
+                return
+            match = matches[int(idx_str)]
+            await safe_edit_or_reply(
+                query.message,
+                f"⏳ <b>Running:</b> Rendering Webview card & posting <b>{html.escape(match['title'])}</b> to <b>{html.escape(ch['title'])}</b>...",
+                prefer_edit=True,
+            )
+            ok, err = await send_match_to_chat(context.bot, ch["chat_id"], match, ch)
+            gc.collect()
+            msg_text = (
+                f"✅ <b>Finished!</b> Posted <b>{html.escape(match['title'])}</b> to <b>{html.escape(ch['title'])}</b>."
+                if ok
+                else f"❌ <b>Failed to post:</b> <code>{html.escape(err[:140])}</code>"
+            )
+            await safe_edit_or_reply(
+                query.message,
+                msg_text,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🎯 Post Another Match", callback_data=f"uch:pick_post:{target_id}")],
+                    [InlineKeyboardButton("⬅️ Back to Channel", callback_data=f"uch:view:{target_id}")],
+                ]),
+                prefer_edit=True,
+            )
+        elif action == "postlive" and len(parts) >= 3:
+            target_id = parts[2]
+            ch = next((c for c in STATE.get("channels", []) if str(c.get("chat_id")) == target_id), None)
+            if not ch or (not is_admin(user_id) and ch.get("owner_id") != user_id):
+                await query.message.reply_text("Permission denied.")
+                return
+            await safe_edit_or_reply(
+                query.message,
+                f"⏳ <b>Running:</b> Fetching LIVE matches for <b>{html.escape(ch['title'])}</b>...",
+                prefer_edit=True,
+            )
+            matches = await fetch_live_matches_resilient()
+            if not matches:
+                await safe_edit_or_reply(
+                    query.message,
+                    f"ℹ️ No LIVE matches found right now for <b>{html.escape(ch['title'])}</b>.\n\nTry <b>🎯 Post Match</b> or <b>📝 Custom Post</b> instead!",
+                    reply_markup=InlineKeyboardMarkup([
+                        [
+                            InlineKeyboardButton("🎯 Post Match", callback_data=f"uch:pick_post:{target_id}"),
+                            InlineKeyboardButton("📝 Custom Post", callback_data=f"uch:custom_post:{target_id}"),
+                        ],
+                        [InlineKeyboardButton("⬅️ Back to Channel", callback_data=f"uch:view:{target_id}")],
+                    ]),
+                    prefer_edit=True,
+                )
+                return
+            sent = 0
+            last_err = ""
+            for idx, m in enumerate(matches, start=1):
+                await safe_edit_or_reply(
+                    query.message,
+                    f"⏳ <b>Running ({idx}/{len(matches)}):</b> Posting <b>{html.escape(m['title'])}</b> to <b>{html.escape(ch['title'])}</b>...",
+                    prefer_edit=True,
+                )
+                ok, err = await send_match_to_chat(context.bot, ch["chat_id"], m, ch)
+                if ok:
+                    sent += 1
+                elif err:
+                    last_err = err
+            gc.collect()
+            err_note = f"\n\n⚠️ <code>{html.escape(last_err[:120])}</code>" if (sent == 0 and last_err) else ""
+            await safe_edit_or_reply(
+                query.message,
+                f"{'✅' if sent > 0 else '❌'} <b>Finished!</b> Sent <b>{sent}/{len(matches)}</b> live match(es) to <b>{html.escape(ch['title'])}</b>.{err_note}",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Channel", callback_data=f"uch:view:{target_id}")]]),
+                prefer_edit=True,
+            )
+        elif action == "custom_post" and len(parts) >= 3:
+            target_id = parts[2]
+            ch = next((c for c in STATE.get("channels", []) if str(c.get("chat_id")) == target_id), None)
+            if not ch or (not is_admin(user_id) and ch.get("owner_id") != user_id):
+                await query.message.reply_text("Permission denied.")
+                return
+            context.user_data["user_custom_post"] = {"step": "awaiting_content", "chat_id": target_id}
+            await safe_edit_or_reply(
+                query.message,
+                f"<b>📝 Custom Post → {html.escape(ch['title'])}</b>\n\n"
+                f"Send any <b>Text, Photo, or Video</b> here now and the bot will publish it straight to your channel.\n\n"
+                f"<i>Optional button:</i> Add a final line like:\n"
+                f"<code>BTN: Watch Live | https://example.com/live</code>",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Channel", callback_data=f"uch:view:{target_id}")]]),
+                prefer_edit=True,
+            )
+        elif action in ("sf", "cf") and len(parts) >= 4:
             val, target_id = parts[2], parts[3]
             ch = next((c for c in STATE.get("channels", []) if str(c.get("chat_id")) == target_id), None)
             if not ch or (not is_admin(user_id) and ch.get("owner_id") != user_id):
@@ -1683,14 +2150,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             else:
                 ch["category_filter"] = val
             save_state(STATE)
-            admin_flag = "✅ Admin Active" if ch.get("admin_active", True) else "⛔ Admin Removed"
-            post_flag = "Auto-Post ON" if ch.get("auto_post", True) else "Paused"
             await safe_edit_or_reply(
                 query.message,
-                f"📺 <b>{html.escape(ch['title'])}</b> (<code>{html.escape(str(ch['chat_id']))}</code>)\n"
-                f"Status: {admin_flag} · {post_flag}\n"
-                f"Members: <b>{ch.get('members', 0):,}</b> · Feed: <code>{ch.get('status_filter', 'all')} / {ch.get('category_filter', 'all')}</code>\n"
-                f"✅ <i>Filter saved ({val})</i>",
+                _user_channel_card_text(ch, f"✅ <i>Filter saved ({val})</i>"),
                 reply_markup=build_user_channel_keyboard(target_id, ch),
                 prefer_edit=True,
             )
@@ -1715,14 +2177,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 }])[0]
                 ok, err = await send_match_to_chat(context.bot, ch["chat_id"], sample, ch)
                 status_note = "✅ <i>Test post delivered to channel!</i>" if ok else f"❌ <i>Test post failed: {html.escape(err[:120])}</i>"
-                admin_flag = "✅ Admin Active" if ch.get("admin_active", True) else "⛔ Admin Removed"
-                post_flag = "Auto-Post ON" if ch.get("auto_post", True) else "Paused"
                 await safe_edit_or_reply(
                     query.message,
-                    f"📺 <b>{html.escape(ch['title'])}</b> (<code>{html.escape(str(ch['chat_id']))}</code>)\n"
-                    f"Status: {admin_flag} · {post_flag}\n"
-                    f"Members: <b>{ch.get('members', 0):,}</b> · Feed: <code>{ch.get('status_filter', 'all')} / {ch.get('category_filter', 'all')}</code>\n"
-                    f"{status_note}",
+                    _user_channel_card_text(ch, status_note),
                     reply_markup=build_user_channel_keyboard(target_id, ch),
                     prefer_edit=True,
                 )
@@ -1737,15 +2194,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 )
             else:
                 ch["auto_post"] = (action == "resume")
+                ch["user_enabled"] = (action == "resume")
                 save_state(STATE)
-                admin_flag = "✅ Admin Active" if ch.get("admin_active", True) else "⛔ Admin Removed"
-                post_flag = "Auto-Post ON" if ch.get("auto_post", True) else "Paused"
                 await safe_edit_or_reply(
                     query.message,
-                    f"📺 <b>{html.escape(ch['title'])}</b> (<code>{html.escape(str(ch['chat_id']))}</code>)\n"
-                    f"Status: {admin_flag} · {post_flag}\n"
-                    f"Members: <b>{ch.get('members', 0):,}</b> · Feed: <code>{ch.get('status_filter', 'all')} / {ch.get('category_filter', 'all')}</code>\n"
-                    f"✅ <i>{'Resumed' if ch['auto_post'] else 'Paused'}</i>",
+                    _user_channel_card_text(ch, f"✅ <i>{'Resumed' if ch['auto_post'] else 'Paused'}</i>"),
                     reply_markup=build_user_channel_keyboard(target_id, ch),
                     prefer_edit=True,
                 )
@@ -2069,6 +2522,8 @@ async def handle_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TY
             existing["admin_active"] = True
             existing["can_post"] = can_post
             existing["auto_post"] = True
+            if actor_id and not is_admin(actor_id):
+                existing["user_enabled"] = True
             existing["members"] = member_count or existing.get("members", 0)
             existing["auto_detected"] = True
             if actor_id:
@@ -2085,6 +2540,7 @@ async def handle_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TY
                 "category_filter": "all",
                 "attach_growth": True,
                 "auto_post": True,
+                "user_enabled": bool(actor_id and not is_admin(actor_id)),
                 "admin_active": True,
                 "can_post": can_post,
                 "auto_detected": True,
@@ -2106,7 +2562,7 @@ async def handle_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TY
                     text=(
                         f"🎉 <b>Channel Connected!</b>\n\n"
                         f"📺 <b>{html.escape(title)}</b> is now linked.\n"
-                        f"Choose which match updates to receive below:{perm_warning}"
+                        f"Use <b>🎯 Post Match</b>, <b>🔴 Post All Live</b>, or <b>📝 Custom Post</b> to post directly to your channel, or customize auto-post filters below:{perm_warning}"
                     ),
                     parse_mode=ParseMode.HTML,
                     reply_markup=build_user_channel_keyboard(chat_id_str, ch_obj),
@@ -2160,9 +2616,13 @@ async def handle_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TY
 
 
 async def rss_autopost_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not STATE.get("auto_post", False):
-        return
-    channels = [c for c in STATE.get("channels", []) if c.get("admin_active", True) and c.get("auto_post", True)]
+    global_auto = bool(STATE.get("auto_post", False))
+    channels = [
+        c for c in STATE.get("channels", [])
+        if c.get("admin_active", True)
+        and c.get("auto_post", True)
+        and (global_auto or (not is_admin(c.get("owner_id")) and c.get("user_enabled", False)))
+    ]
     if not channels:
         return
     try:
@@ -2224,7 +2684,9 @@ async def post_init(app: Application) -> None:
         BotCommand("search", "Search any match, team or tournament"),
         BotCommand("cricket", "Cricket matches"),
         BotCommand("football", "Football matches"),
+        BotCommand("postmychannel", "Post match or custom post to your channel"),
         BotCommand("addtochannel", "Add bot to your channel or group"),
+        BotCommand("linkchannel", "Connect your channel by @username or ID"),
         BotCommand("mychannels", "Manage your connected channels"),
     ]
     admin_commands = user_commands + [
@@ -2266,6 +2728,8 @@ def main() -> None:
     app.add_handler(CommandHandler("football", lambda u, c: cmd_category(u, c, "football")))
     app.add_handler(CommandHandler("search", cmd_search))
     app.add_handler(CommandHandler("addtochannel", cmd_addtochannel))
+    app.add_handler(CommandHandler("linkchannel", cmd_linkchannel))
+    app.add_handler(CommandHandler("postmychannel", cmd_postmychannel))
     app.add_handler(CommandHandler("mychannels", cmd_mychannels))
     app.add_handler(CommandHandler("admin", cmd_admin))
     app.add_handler(CommandHandler("broadcast", cmd_broadcast))
