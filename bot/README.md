@@ -23,21 +23,25 @@ A full-featured async Python Telegram bot built with `python-telegram-bot` v21+ 
 
 ## Commands
 
-### User & Match Commands
-- `/start` — Open interactive match menu
+### User & Channel Owner Commands
+- `/start` — Open interactive match menu, reply keyboard & Add-to-Channel button
+- `/addtochannel` — One-tap link for any user to add the bot as Admin to their channel or group
+- `/mychannels` — Manage your connected channels (filter Cricket/Football/Live-Only or pause/resume)
 - `/live` — Show all currently LIVE NOW matches
 - `/upcoming` — Show all UPCOMING matches with BDT time
 - `/ended` — Show recently ended matches
 - `/cricket` / `/football` — Filter matches by sport
 - `/search <team or tournament>` — Search any match, team, or tournament
 
-### Admin Commands
+### Full-Control Admin Commands (3-Line Menu for `ADMIN_IDS`)
 - `/admin` — Open interactive Telegram Admin Control Panel
-- `/channels` — List all managed channels & groups with member counts
-- `/addchannel <chat_id> [all|live|upcoming] [all|cricket|football]` — Register a channel or group
+- `/broadcast` or `/ad` — Interactive Broadcast Ad wizard (send Text, Photo, or Video ads + CTA button + Pin to all channels and/or all bot users)
+- `/channels` — List all managed & user-added channels/groups with member counts
+- `/addchannel <chat_id> [all|live|upcoming] [all|cricket|football]` — Manually register a channel or group
 - `/removechannel <chat_id>` — Remove a channel or group
 - `/post <search_query>` — Post matching match to all enabled channels
 - `/postlive` — Immediately broadcast all LIVE NOW matches
 - `/promote <invite_link> | <promo_text>` — Send cross-channel growth blast with CTA button
 - `/autopost <on|off>` — Toggle background RSS auto-posting
-- `/stats` — View network member reach & delivery stats
+- `/stats` — View network member reach, user count & delivery stats
+- `/users` — List recent bot subscribers

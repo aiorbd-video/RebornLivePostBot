@@ -39,13 +39,15 @@ function isTelegramRemovalError(msg: string): boolean {
   return /forbidden|not a member|kicked|not enough rights|chat not found|administrator rights/i.test(msg);
 }
 
-const DEFAULT_TEMPLATE = `{status_badge} <b>{title}</b>
+const DEFAULT_TEMPLATE = `{status_badge}
 
-🏟 <b>Tournament:</b> {tournament}
+{sport_icon} <b>{title}</b>
+
+<blockquote>🏆 <b>Tournament:</b> {tournament}
 🎯 <b>Sport:</b> {category}
-🕒 <b>Time (BDT):</b> <code>{bdt_time}</code>
+🕒 <b>BDT Time:</b> <code>{bdt_time}</code></blockquote>
 
-▶️ <a href="{link}">Watch Match Live</a>`;
+▶️ <a href="{link}"><b>Watch Match Live HD</b></a>`;
 
 function formatBdtNow(date = new Date()): string {
   return new Intl.DateTimeFormat('en-GB', {
@@ -563,17 +565,28 @@ async function telegramApi(method: string, payload: Record<string, unknown>, tok
   return data as Record<string, unknown>;
 }
 
+function getSportIcon(category: string): string {
+  const c = category.toLowerCase();
+  if (c.includes('cricket')) return '🏏';
+  if (c.includes('football') || c.includes('soccer')) return '⚽';
+  if (c.includes('basketball') || c.includes('nba')) return '🏀';
+  if (c.includes('tennis')) return '🎾';
+  if (c.includes('motor') || c.includes('f1')) return '🏎';
+  return '🏆';
+}
+
 function buildMatchHtml(match: MatchItem, templateOverride?: string, includeGrowthFooter = true): string {
   const badge =
     match.status === 'live'
-      ? '🔴 <b>LIVE NOW</b>'
+      ? '🔴 <b>LIVE NOW — STREAMING</b>'
       : match.status === 'upcoming'
-        ? '⏰ <b>UPCOMING</b>'
-        : '✅ <b>ENDED</b>';
+        ? '⏰ <b>UPCOMING FIXTURE</b>'
+        : '🏁 <b>FULL TIME · ENDED</b>';
 
   const tpl = templateOverride || store.bot.postTemplate || DEFAULT_TEMPLATE;
   let rendered = tpl
     .replaceAll('{status_badge}', badge)
+    .replaceAll('{sport_icon}', getSportIcon(match.category))
     .replaceAll('{status}', match.status.toUpperCase())
     .replaceAll('{title}', escapeHtml(match.title))
     .replaceAll('{tournament}', escapeHtml(match.tournament))
@@ -582,7 +595,7 @@ function buildMatchHtml(match: MatchItem, templateOverride?: string, includeGrow
     .replaceAll('{link}', escapeHtml(match.link));
 
   if (includeGrowthFooter && store.growth.globalPromoEnabled && store.growth.promoFooterHtml.trim()) {
-    rendered += `\n\n${store.growth.promoFooterHtml.trim()}`;
+    rendered += `\n\n━━━━━━━━━━━━━━━\n${store.growth.promoFooterHtml.trim()}`;
   }
   return rendered;
 }
@@ -864,6 +877,68 @@ async function startServer() {
       res.json({ ok: true, bot: result, snapshot: toSnapshot() });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Bot verification failed' });
+    }
+  });
+
+  app.post('/api/bot/sync-menu', async (_req: Request, res: Response) => {
+    if (!store.botToken) {
+      res.status(400).json({ ok: false, error: 'Configure Telegram Bot Token first.' });
+      return;
+    }
+    const userCommands = [
+      { command: 'start', description: 'Open main menu & add bot to channel' },
+      { command: 'live', description: 'Show all LIVE matches now' },
+      { command: 'upcoming', description: 'Show upcoming matches (BDT)' },
+      { command: 'ended', description: 'Show recently ended matches' },
+      { command: 'search', description: 'Search any match, team or tournament' },
+      { command: 'cricket', description: 'Cricket matches' },
+      { command: 'football', description: 'Football matches' },
+      { command: 'addtochannel', description: 'Add bot to your channel or group' },
+      { command: 'mychannels', description: 'Manage your connected channels' },
+    ];
+    const adminCommands = [
+      ...userCommands,
+      { command: 'admin', description: 'Full-Control Admin Panel' },
+      { command: 'broadcast', description: 'Send Broadcast Ad to channels & users' },
+      { command: 'ad', description: 'Quick Broadcast Ad wizard' },
+      { command: 'channels', description: 'View all network channels & groups' },
+      { command: 'post', description: 'Post a match to all channels' },
+      { command: 'postlive', description: 'Broadcast all LIVE matches now' },
+      { command: 'promote', description: 'Cross-promote another channel/group' },
+      { command: 'autopost', description: 'Toggle Auto-Post ON / OFF' },
+      { command: 'stats', description: 'Network member reach & stats' },
+      { command: 'users', description: 'Bot users directory' },
+    ];
+
+    try {
+      await telegramApi('setMyCommands', {
+        commands: userCommands,
+        scope: { type: 'default' },
+      });
+      await telegramApi('setChatMenuButton', {
+        menu_button: { type: 'commands' },
+      });
+
+      const adminIds = store.bot.adminChatIds
+        .split(',')
+        .map((id) => id.trim())
+        .filter((id) => /^\d+$/.test(id));
+
+      let adminMenusSynced = 0;
+      for (const aid of adminIds) {
+        try {
+          await telegramApi('setMyCommands', {
+            commands: adminCommands,
+            scope: { type: 'chat', chat_id: Number(aid) },
+          });
+          adminMenusSynced += 1;
+        } catch {
+          // admin may not have started chat with bot yet
+        }
+      }
+      res.json({ ok: true, adminMenusSynced, snapshot: toSnapshot() });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Menu sync failed' });
     }
   });
 

@@ -24,20 +24,66 @@ interface PostComposerProps {
   onNavigateToChannels: () => void;
 }
 
-function formatMatchMessage(match: MatchItem, growth: GrowthSettings, includeGrowth: boolean): string {
+type PostStyle = 'card' | 'compact' | 'hype';
+
+function getSportEmoji(category: string): string {
+  const c = category.toLowerCase();
+  if (c.includes('cricket')) return '🏏';
+  if (c.includes('football') || c.includes('soccer')) return '⚽';
+  if (c.includes('basketball') || c.includes('nba')) return '🏀';
+  if (c.includes('tennis')) return '🎾';
+  if (c.includes('motor') || c.includes('f1')) return '🏎';
+  return '🏆';
+}
+
+function formatMatchMessage(
+  match: MatchItem,
+  growth: GrowthSettings,
+  includeGrowth: boolean,
+  style: PostStyle = 'card'
+): string {
+  const icon = getSportEmoji(match.category);
   const statusLine =
     match.status === 'live'
-      ? '🔴 <b>LIVE NOW</b>'
+      ? '🔴 <b>LIVE NOW — STREAMING</b>'
       : match.status === 'upcoming'
-        ? '⏰ <b>UPCOMING</b>'
-        : '✅ <b>ENDED</b>';
+        ? '⏰ <b>UPCOMING FIXTURE</b>'
+        : '🏁 <b>FULL TIME · ENDED</b>';
 
-  let text = `${statusLine} — <b>${match.title}</b>\n\n🏟 Tournament: ${match.tournament}\n🎯 Sport: ${match.category.toUpperCase()}\n🕒 Time: <code>${match.bdtTime}</code>\n\n▶️ <a href="${match.link}">Watch Match Stream</a>`;
+  let text = '';
+  if (style === 'compact') {
+    text = `${statusLine}\n${icon} <b>${match.title}</b>\n🏟 ${match.tournament} · <code>${match.bdtTime}</code>\n\n▶️ <a href="${match.link}"><b>Watch Match Live</b></a>`;
+  } else if (style === 'hype') {
+    text = `🔥 <b>MATCHDAY ALERT</b> · ${statusLine}\n\n${icon} <b>${match.title}</b>\n\n<blockquote>🏆 <b>Event:</b> ${match.tournament}\n🕒 <b>Kickoff (BDT):</b> <code>${match.bdtTime}</code>\n📡 <b>Quality:</b> Full HD · Zero Buffer</blockquote>\n\n👇 <b>Tap below to watch live now!</b>\n▶️ <a href="${match.link}"><b>Open Live Stream</b></a>`;
+  } else {
+    text = `${statusLine}\n\n${icon} <b>${match.title}</b>\n\n<blockquote>🏆 <b>Tournament:</b> ${match.tournament}\n🎯 <b>Sport:</b> ${match.category.toUpperCase()}\n🕒 <b>BDT Time:</b> <code>${match.bdtTime}</code></blockquote>${match.description ? `\n<i>${match.description.slice(0, 140)}</i>` : ''}\n\n▶️ <a href="${match.link}"><b>Watch Match Live HD</b></a>`;
+  }
 
   if (includeGrowth && growth.globalPromoEnabled && growth.targetInviteLink) {
-    text += `\n\n📢 Join <b>${growth.targetChannelName}</b>: ${growth.targetInviteLink}`;
+    text += `\n\n━━━━━━━━━━━━━━━\n📢 <b>Join Backup:</b> <a href="${growth.targetInviteLink}">${growth.targetChannelName}</a>`;
   }
   return text;
+}
+
+function renderInlineFormatting(text: string): React.ReactNode[] {
+  const tokens = text.split(/(<b>.*?<\/b>|<i>.*?<\/i>|<code>.*?<\/code>|<a\s+href="[^"]+">.*?<\/a>)/gi);
+  return tokens.filter(Boolean).map((tok, idx) => {
+    const boldMatch = tok.match(/^<b>([\s\S]*)<\/b>$/i);
+    if (boldMatch) return <strong key={idx} className="font-semibold text-white">{renderInlineFormatting(boldMatch[1])}</strong>;
+    const italicMatch = tok.match(/^<i>([\s\S]*)<\/i>$/i);
+    if (italicMatch) return <em key={idx} className="italic text-slate-300">{renderInlineFormatting(italicMatch[1])}</em>;
+    const codeMatch = tok.match(/^<code>([\s\S]*)<\/code>$/i);
+    if (codeMatch) return <code key={idx} className="font-mono text-[11px] bg-slate-900/80 text-teal-300 px-1 py-0.5 rounded">{codeMatch[1]}</code>;
+    const linkMatch = tok.match(/^<a\s+href="([^"]+)">([\s\S]*)<\/a>$/i);
+    if (linkMatch) {
+      return (
+        <span key={idx} className="text-sky-400 underline underline-offset-2">
+          {renderInlineFormatting(linkMatch[2])}
+        </span>
+      );
+    }
+    return <span key={idx}>{tok.replace(/<[^>]*>/g, '')}</span>;
+  });
 }
 
 export function PostComposer({
@@ -52,6 +98,7 @@ export function PostComposer({
   onNavigateToChannels,
 }: PostComposerProps) {
   const [selectedMatchId, setSelectedMatchId] = useState<string>(preselectedMatch?.id || matches[0]?.id || 'custom');
+  const [postStyle, setPostStyle] = useState<PostStyle>('card');
   const [selectedChannelIds, setSelectedChannelIds] = useState<string[]>(() =>
     channels.filter((c) => c.enabled).map((c) => c.id)
   );
@@ -160,11 +207,31 @@ export function PostComposer({
     }
   };
 
-  // Plain safe text preview stripping HTML tags for visual safety
-  const previewPlainLines = useMemo(() => {
-    return messageHtml
-      .replace(/<\/?(b|strong|i|em|code|a)[^>]*>/gi, '')
-      .split('\n');
+  // Structured Telegram blocks supporting <blockquote> cards cleanly
+  const previewBlocks = useMemo(() => {
+    const blocks: Array<{ kind: 'blockquote' | 'line'; lines: string[] }> = [];
+    const normalized = messageHtml.replace(/<blockquote>([\s\S]*?)<\/blockquote>/gi, (_, inner) => `\n@@BQ_START@@\n${inner}\n@@BQ_END@@\n`);
+    let inBq = false;
+    let bqLines: string[] = [];
+
+    for (const line of normalized.split('\n')) {
+      if (line === '@@BQ_START@@') {
+        inBq = true;
+        bqLines = [];
+        continue;
+      }
+      if (line === '@@BQ_END@@') {
+        inBq = false;
+        blocks.push({ kind: 'blockquote', lines: bqLines });
+        continue;
+      }
+      if (inBq) {
+        bqLines.push(line);
+      } else {
+        blocks.push({ kind: 'line', lines: [line] });
+      }
+    }
+    return blocks;
   }, [messageHtml]);
 
   return (
@@ -277,9 +344,38 @@ export function PostComposer({
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1.5">Telegram HTML Caption</label>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-1.5">
+              <label className="text-xs font-medium text-slate-700">Telegram HTML Caption</label>
+              {activeMatch && (
+                <div className="inline-flex items-center gap-1 p-0.5 bg-slate-100 rounded-md">
+                  {(
+                    [
+                      { id: 'card', label: 'Broadcast Card' },
+                      { id: 'compact', label: 'Compact' },
+                      { id: 'hype', label: 'Matchday Hype' },
+                    ] as const
+                  ).map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => {
+                        setPostStyle(preset.id);
+                        setMessageHtml(formatMatchMessage(activeMatch, growth, includeGrowthBtn, preset.id));
+                      }}
+                      className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+                        postStyle === preset.id
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
             <textarea
-              rows={6}
+              rows={8}
               required
               value={messageHtml}
               onChange={(e) => setMessageHtml(e.target.value)}
@@ -404,11 +500,22 @@ export function PostComposer({
                 <MatchThumbnail src={imageUrl} alt="Telegram Post Thumbnail" className="w-full h-44" />
               )}
               <div className="p-4 space-y-1.5 text-xs leading-relaxed text-slate-100">
-                {previewPlainLines.map((line, i) => (
-                  <p key={i} className={line.trim() === '' ? 'h-2' : ''}>
-                    {line}
-                  </p>
-                ))}
+                {previewBlocks.map((block, i) =>
+                  block.kind === 'blockquote' ? (
+                    <div
+                      key={i}
+                      className="my-1.5 pl-3 pr-2.5 py-2 rounded-r-md bg-teal-950/45 border-l-2 border-teal-400 space-y-0.5 text-slate-200"
+                    >
+                      {block.lines.map((bqLine, j) => (
+                        <p key={j}>{renderInlineFormatting(bqLine)}</p>
+                      ))}
+                    </div>
+                  ) : (
+                    <p key={i} className={block.lines[0]?.trim() === '' ? 'h-1.5' : ''}>
+                      {renderInlineFormatting(block.lines[0] || '')}
+                    </p>
+                  )
+                )}
               </div>
             </div>
 

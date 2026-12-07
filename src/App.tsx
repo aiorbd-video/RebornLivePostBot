@@ -275,6 +275,13 @@ export default function App() {
     return { ok: Boolean(data.ok), username: data.bot?.username, error: data.error };
   };
 
+  const handleSyncMenu = async () => {
+    const res = await fetch('/api/bot/sync-menu', { method: 'POST' });
+    const data = await res.json();
+    if (data.snapshot) setSnapshot(data.snapshot);
+    return { ok: Boolean(data.ok), adminMenusSynced: data.adminMenusSynced, error: data.error };
+  };
+
   const handleClearBotToken = async () => {
     const res = await fetch('/api/bot/clear-token', { method: 'POST' });
     const data = await res.json();
@@ -410,6 +417,7 @@ export default function App() {
                   diagnostics={snapshot.diagnostics}
                   onSaveBotConfig={handleSaveBotConfig}
                   onTestBotToken={handleTestBotToken}
+                  onSyncMenu={handleSyncMenu}
                   onClearBotToken={handleClearBotToken}
                 />
               )}

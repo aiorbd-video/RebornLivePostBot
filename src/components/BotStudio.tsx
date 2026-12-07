@@ -18,6 +18,7 @@ interface BotStudioProps {
   diagnostics: FeedDiagnostic[];
   onSaveBotConfig: (payload: Record<string, unknown>) => Promise<{ ok: boolean; error?: string }>;
   onTestBotToken: (token?: string) => Promise<{ ok: boolean; username?: string; error?: string }>;
+  onSyncMenu: () => Promise<{ ok: boolean; adminMenusSynced?: number; error?: string }>;
   onClearBotToken: () => Promise<void>;
 }
 
@@ -28,6 +29,7 @@ export function BotStudio({
   diagnostics,
   onSaveBotConfig,
   onTestBotToken,
+  onSyncMenu,
   onClearBotToken,
 }: BotStudioProps) {
   const [tokenInput, setTokenInput] = useState('');
@@ -42,6 +44,7 @@ export function BotStudio({
 
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [syncingMenu, setSyncingMenu] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [botFiles, setBotFiles] = useState<Record<BotFileKey, string> | null>(null);
@@ -103,6 +106,28 @@ export function BotStudio({
     }
   };
 
+  const handleSyncMenu = async () => {
+    setSyncingMenu(true);
+    setStatusMsg(null);
+    try {
+      const res = await onSyncMenu();
+      setStatusMsg(
+        res.ok
+          ? {
+              ok: true,
+              text: `Synced 3-line Telegram Menu commands for public users and ${res.adminMenusSynced || 0} admin ID(s).`,
+            }
+          : { ok: false, text: res.error || 'Failed to sync menu commands.' }
+      );
+    } finally {
+      setSyncingMenu(false);
+    }
+  };
+
+  const addChannelDeepLink = bot.botUsername
+    ? `https://t.me/${bot.botUsername.replace(/^@/, '')}?startchannel&admin=post_messages+edit_messages+delete_messages+pin_messages`
+    : '';
+
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   const rssEndpoints = [
     { label: 'All Live & Upcoming', url: `${rssBaseUrl}/rss.xml`, mirror: `${origin}/rss.xml` },
@@ -157,16 +182,42 @@ export function BotStudio({
                 {testing ? 'Testing...' : 'Test Bot'}
               </button>
               {bot.hasToken && (
-                <button
-                  type="button"
-                  onClick={onClearBotToken}
-                  aria-label="Clear stored bot token"
-                  className="p-2 text-slate-400 hover:text-red-600 border border-slate-200 rounded-lg shrink-0"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={handleSyncMenu}
+                    disabled={syncingMenu}
+                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 rounded-lg hover:bg-teal-100 disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    {syncingMenu ? 'Syncing...' : 'Sync 3-Line Menu'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onClearBotToken}
+                    aria-label="Clear stored bot token"
+                    className="p-2 text-slate-400 hover:text-red-600 border border-slate-200 rounded-lg shrink-0"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </>
               )}
             </div>
+            {addChannelDeepLink && (
+              <div className="flex items-center justify-between gap-2 px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs">
+                <span className="truncate text-slate-600">
+                  <span className="font-medium text-slate-800">User Add-to-Channel Link:</span>{' '}
+                  <span className="font-mono text-[11px]">{addChannelDeepLink}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => copyText('add_channel_link', addChannelDeepLink)}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-teal-700 hover:text-teal-900 whitespace-nowrap shrink-0"
+                >
+                  {copiedKey === 'add_channel_link' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  {copiedKey === 'add_channel_link' ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
