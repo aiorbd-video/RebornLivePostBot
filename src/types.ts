@@ -69,6 +69,7 @@ export interface BotSettings {
   rssUpcomingUrl: string;
   pollIntervalSec: number;
   autoPostEnabled: boolean;
+  useWebviewCard?: boolean;
   postTemplate: string;
   lastSyncAt?: string;
   lastSyncStatus?: 'ok' | 'html_fallback' | 'error';

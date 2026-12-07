@@ -22,7 +22,7 @@ interface BotStudioProps {
   onClearBotToken: () => Promise<void>;
 }
 
-type BotFileKey = 'requirements.txt' | 'bot.py' | '.env.example' | 'README.md';
+type BotFileKey = 'requirements.txt' | 'bot.py' | 'card_renderer.py' | '.env.example' | 'README.md';
 
 export function BotStudio({
   bot,
@@ -40,6 +40,7 @@ export function BotStudio({
   const [rssUpcomingUrl, setRssUpcomingUrl] = useState(bot.rssUpcomingUrl);
   const [pollIntervalSec, setPollIntervalSec] = useState(bot.pollIntervalSec);
   const [autoPostEnabled, setAutoPostEnabled] = useState(bot.autoPostEnabled);
+  const [useWebviewCard, setUseWebviewCard] = useState(bot.useWebviewCard ?? true);
   const [postTemplate, setPostTemplate] = useState(bot.postTemplate);
 
   const [saving, setSaving] = useState(false);
@@ -78,6 +79,7 @@ export function BotStudio({
         rssUpcomingUrl,
         pollIntervalSec,
         autoPostEnabled,
+        useWebviewCard,
         postTemplate,
       });
       if (res.ok) {
@@ -303,21 +305,33 @@ export function BotStudio({
           </div>
 
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-slate-100">
-            <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={autoPostEnabled}
-                onChange={(e) => setAutoPostEnabled(e.target.checked)}
-                className="rounded border-slate-300 text-teal-700"
-              />
-              <Play className="w-3.5 h-3.5 text-teal-700" />
-              Enable Server Auto-Poster Loop
-            </label>
+            <div className="flex flex-col gap-2">
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoPostEnabled}
+                  onChange={(e) => setAutoPostEnabled(e.target.checked)}
+                  className="rounded border-slate-300 text-teal-700"
+                />
+                <Play className="w-3.5 h-3.5 text-teal-700" />
+                Enable Server Auto-Poster Loop
+              </label>
+
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={useWebviewCard}
+                  onChange={(e) => setUseWebviewCard(e.target.checked)}
+                  className="rounded border-slate-300 text-teal-700"
+                />
+                Render Webview Match Card Image (PNG) for Auto-Posts
+              </label>
+            </div>
 
             <button
               type="submit"
               disabled={saving}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap self-start sm:self-center"
             >
               <Save className="w-3.5 h-3.5" />
               {saving ? 'Saving...' : 'Save Bot Settings'}
@@ -423,7 +437,7 @@ export function BotStudio({
         </div>
 
         <div className="px-5 pt-3 border-b border-slate-200 bg-slate-50 flex items-center gap-1 overflow-x-auto">
-          {(['requirements.txt', 'bot.py', '.env.example', 'README.md'] as BotFileKey[]).map((fileKey) => (
+          {(['requirements.txt', 'bot.py', 'card_renderer.py', '.env.example', 'README.md'] as BotFileKey[]).map((fileKey) => (
             <button
               key={fileKey}
               type="button"

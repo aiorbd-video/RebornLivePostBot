@@ -35,6 +35,8 @@ from telegram.ext import (
     filters,
 )
 
+from card_renderer import render_match_card
+
 load_dotenv()
 
 logging.basicConfig(
@@ -62,6 +64,7 @@ def default_state() -> Dict[str, Any]:
     return {
         # Safe default: stay paused until admin explicitly enables via /autopost on or Admin button
         "auto_post": os.getenv("AUTO_POST_DEFAULT", "false").lower() in ("true", "1", "yes"),
+        "use_webview_card": os.getenv("USE_WEBVIEW_CARD", "true").lower() in ("true", "1", "yes"),
         "rss_all_url": RSS_ALL_URL,
         "channels": [],
         "users": {},  # str(user_id) -> {"id": int, "name": str, "username": str, "joined_at": str}
@@ -320,11 +323,42 @@ def build_match_keyboard(match: Dict[str, Any], channel: Optional[Dict[str, Any]
     return InlineKeyboardMarkup(buttons)
 
 
+async def _fetch_thumbnail_bytes(url: str) -> Optional[bytes]:
+    if not url or not url.startswith("http"):
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=8, follow_redirects=True) as client:
+            resp = await client.get(url)
+            if resp.status_code == 200 and resp.content:
+                return resp.content
+    except Exception:
+        return None
+    return None
+
+
 async def send_match_to_chat(bot: Any, chat_id: str, match: Dict[str, Any], channel: Optional[Dict[str, Any]] = None) -> bool:
     caption = build_match_caption(match, channel)
     markup = build_match_keyboard(match, channel)
     thumb = match.get("thumbnail", "")
+    use_card = STATE.get("use_webview_card", True)
     try:
+        if use_card:
+            try:
+                thumb_bytes = await _fetch_thumbnail_bytes(thumb)
+                card_io = render_match_card(match, thumb_bytes)
+                await bot.send_photo(
+                    chat_id=chat_id,
+                    photo=card_io,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
+                )
+                STATE["total_posts_sent"] = STATE.get("total_posts_sent", 0) + 1
+                save_state(STATE)
+                return True
+            except Exception as card_exc:
+                logger.warning("Webview card render fallback for %s: %s", chat_id, card_exc)
+
         if thumb.startswith("http"):
             await bot.send_photo(
                 chat_id=chat_id,
@@ -421,6 +455,7 @@ def build_user_channel_keyboard(chat_id: str, ch: Dict[str, Any]) -> InlineKeybo
 
 def build_admin_panel_keyboard() -> InlineKeyboardMarkup:
     auto_label = "Auto-Post: ON" if STATE.get("auto_post") else "Auto-Post: OFF"
+    card_label = "Webview Card: ON" if STATE.get("use_webview_card", True) else "Webview Card: OFF"
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("📣 Broadcast Ad", callback_data="admin:broadcast_start"),
@@ -428,10 +463,13 @@ def build_admin_panel_keyboard() -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(f"⚙️ {auto_label}", callback_data="admin:toggle_auto"),
-            InlineKeyboardButton("📺 All Channels", callback_data="admin:channels"),
+            InlineKeyboardButton(f"🖼 {card_label}", callback_data="admin:toggle_card"),
         ],
         [
+            InlineKeyboardButton("📺 All Channels", callback_data="admin:channels"),
             InlineKeyboardButton("👥 Users & Stats", callback_data="admin:stats"),
+        ],
+        [
             InlineKeyboardButton("➕ Add Bot to Channel", callback_data="user:addchannel_guide"),
         ],
     ])
@@ -589,11 +627,13 @@ async def send_admin_home(target_msg: Any) -> None:
     active_ch = sum(1 for c in STATE.get("channels", []) if c.get("admin_active", True))
     total_users = len(STATE.get("users", {}))
     auto_state = "ON" if STATE.get("auto_post") else "OFF (Safe Mode)"
+    card_state = "ON (1200×675 Visual Card)" if STATE.get("use_webview_card", True) else "OFF (Raw Thumb)"
     await target_msg.reply_text(
         f"<b>🛠 Full-Control Admin Command Center</b>\n\n"
         f"• Active Channels/Groups: <b>{active_ch}</b>\n"
         f"• Registered Bot Users: <b>{total_users:,}</b>\n"
         f"• Global Auto-Post: <b>{auto_state}</b>\n"
+        f"• Webview Card Design: <b>{card_state}</b>\n"
         f"• Total Match Posts: <b>{STATE.get('total_posts_sent', 0):,}</b>\n"
         f"• Broadcast Ads Sent: <b>{STATE.get('total_ads_sent', 0):,}</b>\n\n"
         f"<b>Quick Commands:</b>\n"
@@ -1094,7 +1134,16 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         elif data == "admin:toggle_auto":
             STATE["auto_post"] = not STATE.get("auto_post", False)
             save_state(STATE)
+            await query.message.edit_reply_markup(reply_markup=build_admin_panel_keyboard())
             await query.message.reply_text(f"Auto-post is now <b>{'ON' if STATE['auto_post'] else 'OFF'}</b>.", parse_mode=ParseMode.HTML)
+        elif data == "admin:toggle_card":
+            STATE["use_webview_card"] = not STATE.get("use_webview_card", True)
+            save_state(STATE)
+            await query.message.edit_reply_markup(reply_markup=build_admin_panel_keyboard())
+            await query.message.reply_text(
+                f"Webview Match Card posting is now <b>{'ON (1200×675 Design)' if STATE['use_webview_card'] else 'OFF'}</b>.",
+                parse_mode=ParseMode.HTML,
+            )
         elif data == "admin:autopost_on":
             STATE["auto_post"] = True
             save_state(STATE)

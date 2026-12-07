@@ -19,6 +19,7 @@ A full-featured async Python Telegram bot built with `python-telegram-bot` v21+ 
 4. Add your bot as **Administrator** to any Telegram channel or group (with permission to post and pin messages).
    - The bot automatically detects the promotion via `my_chat_member`, adds the channel to its list, and notifies you.
    - For safety, auto-posting starts **PAUSED** (`OFF`) until you send `/autopost on` (or tap the button in the admin notification).
+   - Each match post renders a `1200x675` Webview Match Card banner image (`card_renderer.py`, toggleable via `USE_WEBVIEW_CARD` or `/admin`).
    - If the bot is ever removed or demoted from Admin in a channel, it automatically stops posting to that channel.
 
 ## Commands

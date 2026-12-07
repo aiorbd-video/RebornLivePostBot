@@ -4,6 +4,7 @@ import path from 'path';
 import dotenv from 'dotenv';
 import { XMLParser } from 'fast-xml-parser';
 import JSZip from 'jszip';
+import { Resvg } from '@resvg/resvg-js';
 import type {
   BotSettings,
   ChannelConfig,
@@ -179,6 +180,7 @@ function createInitialStore(): InternalStore {
       rssUpcomingUrl: 'https://rebornlive.pages.dev/rss-upcoming.xml',
       pollIntervalSec: 90,
       autoPostEnabled: false,
+      useWebviewCard: true,
       postTemplate: DEFAULT_TEMPLATE,
     },
     growth: {
@@ -600,10 +602,172 @@ function buildMatchHtml(match: MatchItem, templateOverride?: string, includeGrow
   return rendered;
 }
 
+function escapeXml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function splitMatchTeams(title: string): { teamA: string; teamB: string; subtitle: string } | null {
+  const [mainPart, subtitle = ''] = title.split(/\s*[—\-|]\s*/, 2);
+  const vsParts = mainPart.split(/\s+(?:vs\.?|v)\s+/i);
+  if (vsParts.length === 2 && vsParts[0].trim() && vsParts[1].trim()) {
+    return { teamA: vsParts[0].trim(), teamB: vsParts[1].trim(), subtitle: subtitle.trim() };
+  }
+  return null;
+}
+
+function wrapTextLines(text: string, maxChars: number, maxLines: number): string[] {
+  const words = text.trim().split(/\s+/);
+  const lines: string[] = [];
+  let cur = '';
+  for (const w of words) {
+    if ((cur + ' ' + w).trim().length <= maxChars) {
+      cur = (cur + ' ' + w).trim();
+    } else {
+      if (cur) lines.push(cur);
+      cur = w;
+      if (lines.length >= maxLines) break;
+    }
+  }
+  if (cur && lines.length < maxLines) lines.push(cur);
+  return lines;
+}
+
+async function resolveImageDataUri(thumbnailUrl: string): Promise<string | null> {
+  if (!thumbnailUrl) return null;
+  try {
+    if (thumbnailUrl.startsWith('/src/assets/')) {
+      const localPath = path.resolve(process.cwd(), thumbnailUrl.replace(/^\//, ''));
+      if (fs.existsSync(localPath)) {
+        const ext = path.extname(localPath).toLowerCase();
+        const mime = ext === '.png' ? 'image/png' : 'image/jpeg';
+        const b64 = fs.readFileSync(localPath).toString('base64');
+        return `data:${mime};base64,${b64}`;
+      }
+    } else if (/^https?:\/\//i.test(thumbnailUrl)) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      const resp = await fetch(thumbnailUrl, { signal: controller.signal });
+      clearTimeout(timer);
+      if (resp.ok) {
+        const ctype = resp.headers.get('content-type')?.split(';')[0] || 'image/jpeg';
+        const buf = Buffer.from(await resp.arrayBuffer());
+        return `data:${ctype};base64,${buf.toString('base64')}`;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function renderMatchCardPng(match: MatchItem): Promise<Buffer> {
+  const bgDataUri = await resolveImageDataUri(match.thumbnail);
+  const statusUpper = match.status === 'live' ? 'LIVE NOW' : match.status === 'upcoming' ? 'UPCOMING' : 'ENDED';
+  const badgeColor = match.status === 'live' ? '#dc2626' : match.status === 'upcoming' ? '#d97706' : '#475569';
+  const badgeWidth = match.status === 'live' ? 168 : match.status === 'upcoming' ? 174 : 138;
+  const ctaLabel = match.status === 'live' ? 'WATCH LIVE HD' : 'MATCH STREAM';
+  const teams = splitMatchTeams(match.title);
+
+  let heroBlock = '';
+  if (teams) {
+    const teamA = escapeXml(teams.teamA.slice(0, 26));
+    const teamB = escapeXml(teams.teamB.slice(0, 26));
+    const sub = teams.subtitle ? escapeXml(teams.subtitle.slice(0, 62)) : '';
+    heroBlock = `
+      <text x="64" y="292" fill="#ffffff" font-family="Noto Sans" font-size="56" font-weight="700" letter-spacing="-0.5">${teamA}</text>
+      <rect x="64" y="324" width="66" height="42" rx="8" fill="#14b8a6" />
+      <text x="97" y="352" text-anchor="middle" fill="#ffffff" font-family="Noto Sans" font-size="23" font-weight="700">VS</text>
+      <text x="148" y="362" fill="#f1f5f9" font-family="Noto Sans" font-size="54" font-weight="700" letter-spacing="-0.5">${teamB}</text>
+      ${sub ? `<text x="64" y="420" fill="#cbd5e1" font-family="Noto Sans" font-size="25" font-weight="400">${sub}</text>` : ''}
+    `;
+  } else {
+    const wrapped = wrapTextLines(match.title, 30, 2);
+    heroBlock = wrapped
+      .map(
+        (line, i) =>
+          `<text x="64" y="${296 + i * 68}" fill="#ffffff" font-family="Noto Sans" font-size="54" font-weight="700" letter-spacing="-0.5">${escapeXml(line)}</text>`
+      )
+      .join('\n');
+  }
+
+  const descLine = match.description
+    ? `<text x="64" y="476" fill="#94a3b8" font-family="Noto Sans" font-size="23" font-weight="400">${escapeXml(match.description.slice(0, 74))}</text>`
+    : '';
+
+  const svg = `<?xml version="1.0" encoding="UTF-8"?>
+<svg width="1200" height="675" viewBox="0 0 1200 675" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bgFallback" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a" />
+      <stop offset="100%" stop-color="#134e4a" />
+    </linearGradient>
+    <linearGradient id="scrimV" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#090d16" stop-opacity="0.62" />
+      <stop offset="50%" stop-color="#090d16" stop-opacity="0.72" />
+      <stop offset="100%" stop-color="#090d16" stop-opacity="0.95" />
+    </linearGradient>
+    <linearGradient id="scrimH" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#090d16" stop-opacity="0.55" />
+      <stop offset="65%" stop-color="#090d16" stop-opacity="0.1" />
+      <stop offset="100%" stop-color="#090d16" stop-opacity="0.2" />
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="675" fill="url(#bgFallback)" />
+  ${bgDataUri ? `<image href="${bgDataUri}" x="0" y="0" width="1200" height="675" preserveAspectRatio="xMidYMid slice" />` : ''}
+  <rect width="1200" height="675" fill="url(#scrimV)" />
+  <rect width="1200" height="675" fill="url(#scrimH)" />
+
+  <rect x="24" y="24" width="1152" height="627" rx="20" fill="none" stroke="#ffffff" stroke-opacity="0.16" stroke-width="2" />
+
+  <rect x="64" y="58" width="${badgeWidth}" height="44" rx="8" fill="${badgeColor}" />
+  ${match.status === 'live' ? '<circle cx="88" cy="80" r="6" fill="#ffffff" />' : ''}
+  <text x="${match.status === 'live' ? 104 : 84}" y="87" fill="#ffffff" font-family="Noto Sans" font-size="20" font-weight="700" letter-spacing="0.8">${statusUpper}</text>
+
+  <text x="${64 + badgeWidth + 24}" y="87" fill="#cbd5e1" font-family="Noto Sans" font-size="20" font-weight="700" letter-spacing="1.2">${escapeXml(match.category.toUpperCase())}</text>
+  <text x="1136" y="87" text-anchor="end" fill="#2dd4bf" font-family="Noto Sans" font-size="22" font-weight="700" letter-spacing="2">REBORNLIVE</text>
+
+  <text x="64" y="205" fill="#2dd4bf" font-family="Noto Sans" font-size="25" font-weight="700">${escapeXml(match.tournament)}</text>
+
+  ${heroBlock}
+  ${descLine}
+
+  <line x1="64" y1="538" x2="1136" y2="538" stroke="#ffffff" stroke-opacity="0.2" stroke-width="2" />
+  <text x="64" y="592" fill="#e2e8f0" font-family="JetBrains Mono" font-size="22" font-weight="500">BDT: ${escapeXml(match.bdtTime)}</text>
+
+  <rect x="892" y="556" width="244" height="56" rx="10" fill="#0f766e" />
+  <text x="1014" y="591" text-anchor="middle" fill="#ffffff" font-family="Noto Sans" font-size="20" font-weight="700" letter-spacing="0.6">${ctaLabel}</text>
+</svg>`;
+
+  const fontFiles = [
+    '/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf',
+    '/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf',
+    '/usr/share/fonts/truetype/noto/NotoSansBengali-Bold.ttf',
+    '/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Medium.ttf',
+  ].filter((p) => fs.existsSync(p));
+
+  const resvg = new Resvg(svg, {
+    fitTo: { mode: 'width', value: 1200 },
+    font: {
+      fontFiles,
+      loadSystemFonts: true,
+      defaultFontFamily: 'Noto Sans',
+    },
+  });
+  return resvg.render().asPng();
+}
+
 async function sendTelegramPost(params: {
   chatId: string;
   htmlText: string;
   imageUrl?: string;
+  photoBuffer?: Buffer;
+  photoFilename?: string;
   buttons?: Array<{ text: string; url: string }>;
   pin?: boolean;
 }): Promise<number> {
@@ -615,7 +779,22 @@ async function sendTelegramPost(params: {
   let messageId = 0;
 
   const img = (params.imageUrl || '').trim();
-  if (img && img.startsWith('/src/assets/')) {
+  if (params.photoBuffer && params.photoBuffer.length > 0) {
+    const form = new FormData();
+    form.append('chat_id', params.chatId);
+    form.append('caption', params.htmlText);
+    form.append('parse_mode', 'HTML');
+    if (replyMarkup) form.append('reply_markup', JSON.stringify(replyMarkup));
+    form.append('photo', new Blob([new Uint8Array(params.photoBuffer)], { type: 'image/png' }), params.photoFilename || 'match-card.png');
+
+    const resp = await fetch(`https://api.telegram.org/bot${store.botToken}/sendPhoto`, {
+      method: 'POST',
+      body: form,
+    });
+    const json = (await resp.json()) as { ok: boolean; result?: { message_id?: number }; description?: string };
+    if (!json.ok) throw new Error(json.description || 'Telegram sendPhoto failed');
+    messageId = json.result?.message_id || 0;
+  } else if (img && img.startsWith('/src/assets/')) {
     const localFilePath = path.resolve(process.cwd(), img.replace(/^\//, ''));
     if (fs.existsSync(localFilePath)) {
       const form = new FormData();
@@ -699,11 +878,22 @@ async function runAutoPosterTick(): Promise<void> {
         buttons.push({ text: `🚀 ${store.growth.promoButtonLabel}`, url: store.growth.targetInviteLink });
       }
 
+      let cardBuffer: Buffer | undefined;
+      if (store.bot.useWebviewCard !== false) {
+        try {
+          cardBuffer = await renderMatchCardPng(match);
+        } catch {
+          cardBuffer = undefined;
+        }
+      }
+
       try {
         const msgId = await sendTelegramPost({
           chatId: ch.chatId,
           htmlText: buildMatchHtml(match, undefined, ch.attachGrowthPromo),
           imageUrl: match.thumbnail,
+          photoBuffer: cardBuffer,
+          photoFilename: `${match.id}.png`,
           buttons,
         });
         ch.postsSent += 1;
@@ -834,6 +1024,7 @@ async function startServer() {
         rssUpcomingUrl,
         pollIntervalSec,
         autoPostEnabled,
+        useWebviewCard,
         postTemplate,
       } = req.body as Record<string, unknown>;
 
@@ -853,6 +1044,7 @@ async function startServer() {
       if (typeof rssUpcomingUrl === 'string' && rssUpcomingUrl.trim()) store.bot.rssUpcomingUrl = rssUpcomingUrl.trim();
       if (typeof pollIntervalSec === 'number') store.bot.pollIntervalSec = Math.max(30, pollIntervalSec);
       if (typeof autoPostEnabled === 'boolean') store.bot.autoPostEnabled = autoPostEnabled;
+      if (typeof useWebviewCard === 'boolean') store.bot.useWebviewCard = useWebviewCard;
       if (typeof postTemplate === 'string') store.bot.postTemplate = postTemplate;
 
       saveStore(store);
@@ -1044,6 +1236,22 @@ async function startServer() {
     store.matches = getDefaultMatches();
     saveStore(store);
     res.json({ ok: true, snapshot: toSnapshot() });
+  });
+
+  app.get('/api/matches/:id/card.png', async (req: Request, res: Response) => {
+    const match = store.matches.find((m) => m.id === req.params.id);
+    if (!match) {
+      res.status(404).send('Match not found');
+      return;
+    }
+    try {
+      const png = await renderMatchCardPng(match);
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(png);
+    } catch (err) {
+      res.status(500).send(err instanceof Error ? err.message : 'Card render failed');
+    }
   });
 
   // Channels & Groups Management
@@ -1284,6 +1492,7 @@ async function startServer() {
       matchId,
       htmlText,
       imageUrl,
+      useWebviewCard,
       buttons,
       pin,
       kind,
@@ -1293,6 +1502,7 @@ async function startServer() {
       matchId?: string;
       htmlText: string;
       imageUrl?: string;
+      useWebviewCard?: boolean;
       buttons?: Array<{ text: string; url: string }>;
       pin?: boolean;
       kind?: PostLogEntry['kind'];
@@ -1304,6 +1514,20 @@ async function startServer() {
       return;
     }
 
+    let cardBuffer: Buffer | undefined;
+    const shouldRenderCard = useWebviewCard ?? store.bot.useWebviewCard ?? true;
+    if (shouldRenderCard && matchId) {
+      const matched = store.matches.find((m) => m.id === matchId);
+      if (matched) {
+        try {
+          const targetMatch = imageUrl && imageUrl.trim() ? { ...matched, thumbnail: imageUrl.trim() } : matched;
+          cardBuffer = await renderMatchCardPng(targetMatch);
+        } catch {
+          cardBuffer = undefined;
+        }
+      }
+    }
+
     const results: Array<{ channelId: string; channelName: string; ok: boolean; messageId?: number; error?: string }> = [];
     for (const cid of channelIds) {
       const ch = store.channels.find((c) => c.id === cid);
@@ -1313,6 +1537,8 @@ async function startServer() {
           chatId: ch.chatId,
           htmlText,
           imageUrl,
+          photoBuffer: cardBuffer,
+          photoFilename: matchId ? `${matchId}.png` : 'match-card.png',
           buttons,
           pin,
         });
@@ -1459,6 +1685,8 @@ RSS_ALL_URL=${store.bot.rssAllUrl}
 RSS_LIVE_URL=${store.bot.rssLiveUrl}
 RSS_UPCOMING_URL=${store.bot.rssUpcomingUrl}
 POLL_INTERVAL_SECONDS=${store.bot.pollIntervalSec}
+AUTO_POST_DEFAULT=false
+USE_WEBVIEW_CARD=${store.bot.useWebviewCard !== false ? 'true' : 'false'}
 GROWTH_CHANNEL_NAME=${store.growth.targetChannelName}
 GROWTH_INVITE_LINK=${store.growth.targetInviteLink}
 GROWTH_BUTTON_LABEL=${store.growth.promoButtonLabel}
@@ -1466,6 +1694,7 @@ GROWTH_BUTTON_LABEL=${store.growth.promoButtonLabel}
     res.json({
       'requirements.txt': readBotFile('requirements.txt'),
       'bot.py': readBotFile('bot.py'),
+      'card_renderer.py': readBotFile('card_renderer.py'),
       '.env.example': customEnv,
       'README.md': readBotFile('README.md'),
     });
@@ -1481,12 +1710,15 @@ RSS_ALL_URL=${store.bot.rssAllUrl}
 RSS_LIVE_URL=${store.bot.rssLiveUrl}
 RSS_UPCOMING_URL=${store.bot.rssUpcomingUrl}
 POLL_INTERVAL_SECONDS=${store.bot.pollIntervalSec}
+AUTO_POST_DEFAULT=false
+USE_WEBVIEW_CARD=${store.bot.useWebviewCard !== false ? 'true' : 'false'}
 GROWTH_CHANNEL_NAME=${store.growth.targetChannelName}
 GROWTH_INVITE_LINK=${store.growth.targetInviteLink}
 GROWTH_BUTTON_LABEL=${store.growth.promoButtonLabel}
 `;
       zip.file('requirements.txt', readBotFile('requirements.txt'));
       zip.file('bot.py', readBotFile('bot.py'));
+      zip.file('card_renderer.py', readBotFile('card_renderer.py'));
       zip.file('.env.example', customEnv);
       zip.file('README.md', readBotFile('README.md'));
 

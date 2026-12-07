@@ -139,6 +139,7 @@ export default function App() {
     matchId?: string;
     htmlText: string;
     imageUrl?: string;
+    useWebviewCard?: boolean;
     buttons: Array<{ text: string; url: string }>;
     pin: boolean;
     kind: PostLogEntry['kind'];
@@ -379,6 +380,7 @@ export default function App() {
                   logs={snapshot.logs}
                   preselectedMatch={preselectedMatch}
                   hasBotToken={snapshot.bot.hasToken}
+                  defaultUseWebviewCard={snapshot.bot.useWebviewCard ?? true}
                   onSendPost={handleSendPost}
                   onNavigateToBot={() => setActiveTab('bot')}
                   onNavigateToChannels={() => setActiveTab('channels')}

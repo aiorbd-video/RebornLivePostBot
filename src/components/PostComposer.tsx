@@ -10,11 +10,13 @@ interface PostComposerProps {
   logs: PostLogEntry[];
   preselectedMatch: MatchItem | null;
   hasBotToken: boolean;
+  defaultUseWebviewCard?: boolean;
   onSendPost: (payload: {
     channelIds: string[];
     matchId?: string;
     htmlText: string;
     imageUrl?: string;
+    useWebviewCard?: boolean;
     buttons: Array<{ text: string; url: string }>;
     pin: boolean;
     kind: PostLogEntry['kind'];
@@ -93,12 +95,14 @@ export function PostComposer({
   logs,
   preselectedMatch,
   hasBotToken,
+  defaultUseWebviewCard = true,
   onSendPost,
   onNavigateToBot,
   onNavigateToChannels,
 }: PostComposerProps) {
   const [selectedMatchId, setSelectedMatchId] = useState<string>(preselectedMatch?.id || matches[0]?.id || 'custom');
   const [postStyle, setPostStyle] = useState<PostStyle>('card');
+  const [useWebviewCard, setUseWebviewCard] = useState<boolean>(defaultUseWebviewCard);
   const [selectedChannelIds, setSelectedChannelIds] = useState<string[]>(() =>
     channels.filter((c) => c.enabled).map((c) => c.id)
   );
@@ -188,6 +192,7 @@ export function PostComposer({
         matchId: activeMatch?.id,
         htmlText: messageHtml,
         imageUrl: imageUrl.trim() || undefined,
+        useWebviewCard: Boolean(activeMatch && useWebviewCard),
         buttons,
         pin: pinMessage,
         kind: activeMatch ? 'match_manual' : 'custom_broadcast',
@@ -383,8 +388,21 @@ export function PostComposer({
             />
           </div>
 
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1.5">Thumbnail Image URL or Local Asset</label>
+          <div className="space-y-2.5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <label className="block text-xs font-medium text-slate-700">Thumbnail Image URL or Local Asset</label>
+              {activeMatch && (
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-teal-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={useWebviewCard}
+                    onChange={(e) => setUseWebviewCard(e.target.checked)}
+                    className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                  />
+                  Post as Webview Card Image (1200×675 PNG)
+                </label>
+              )}
+            </div>
             <input
               type="text"
               value={imageUrl}
@@ -492,12 +510,20 @@ export function PostComposer({
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 text-white space-y-4">
             <div className="flex items-center justify-between text-xs text-slate-400">
               <span className="font-medium text-slate-200">Telegram Message Preview</span>
-              <span className="font-mono">HTML + Inline Keyboard</span>
+              <span className="font-mono">
+                {activeMatch && useWebviewCard ? 'Webview Card PNG + HTML' : 'HTML + Inline Keyboard'}
+              </span>
             </div>
 
             <div className="bg-slate-800/90 border border-slate-700/80 rounded-xl overflow-hidden">
-              {imageUrl && (
-                <MatchThumbnail src={imageUrl} alt="Telegram Post Thumbnail" className="w-full h-44" />
+              {activeMatch && useWebviewCard ? (
+                <MatchThumbnail
+                  src={`/api/matches/${activeMatch.id}/card.png?v=${encodeURIComponent(activeMatch.status + activeMatch.bdtTime)}`}
+                  alt="Webview Match Card Preview"
+                  className="w-full aspect-video"
+                />
+              ) : (
+                imageUrl && <MatchThumbnail src={imageUrl} alt="Telegram Post Thumbnail" className="w-full h-44" />
               )}
               <div className="p-4 space-y-1.5 text-xs leading-relaxed text-slate-100">
                 {previewBlocks.map((block, i) =>
