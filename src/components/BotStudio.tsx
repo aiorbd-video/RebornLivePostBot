@@ -5,6 +5,7 @@ import {
   Copy,
   Download,
   KeyRound,
+  Loader2,
   Play,
   Rss,
   Save,
@@ -46,6 +47,7 @@ export function BotStudio({
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [syncingMenu, setSyncingMenu] = useState(false);
+  const [clearing, setClearing] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [botFiles, setBotFiles] = useState<Record<BotFileKey, string> | null>(null);
@@ -180,7 +182,7 @@ export function BotStudio({
                 disabled={testing || (!tokenInput.trim() && !bot.hasToken)}
                 className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
               >
-                <ShieldCheck className="w-3.5 h-3.5 text-teal-700" />
+                {testing ? <Loader2 className="w-3.5 h-3.5 text-teal-700 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5 text-teal-700" />}
                 {testing ? 'Testing...' : 'Test Bot'}
               </button>
               {bot.hasToken && (
@@ -191,15 +193,24 @@ export function BotStudio({
                     disabled={syncingMenu}
                     className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 rounded-lg hover:bg-teal-100 disabled:opacity-50 whitespace-nowrap shrink-0"
                   >
+                    {syncingMenu && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                     {syncingMenu ? 'Syncing...' : 'Sync 3-Line Menu'}
                   </button>
                   <button
                     type="button"
-                    onClick={onClearBotToken}
+                    onClick={async () => {
+                      setClearing(true);
+                      try {
+                        await onClearBotToken();
+                      } finally {
+                        setClearing(false);
+                      }
+                    }}
+                    disabled={clearing}
                     aria-label="Clear stored bot token"
-                    className="p-2 text-slate-400 hover:text-red-600 border border-slate-200 rounded-lg shrink-0"
+                    className="p-2 text-slate-400 hover:text-red-600 border border-slate-200 rounded-lg disabled:opacity-50 shrink-0"
                   >
-                    <Trash2 className="w-4 h-4" />
+                    {clearing ? <Loader2 className="w-4 h-4 animate-spin text-teal-700" /> : <Trash2 className="w-4 h-4" />}
                   </button>
                 </>
               )}
@@ -331,9 +342,9 @@ export function BotStudio({
             <button
               type="submit"
               disabled={saving}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap self-start sm:self-center"
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap self-start sm:self-center"
             >
-              <Save className="w-3.5 h-3.5" />
+              {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
               {saving ? 'Saving...' : 'Save Bot Settings'}
             </button>
           </div>

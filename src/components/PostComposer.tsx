@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Check, ExternalLink, Pin, Send, Sparkles } from 'lucide-react';
+import { Check, ExternalLink, Loader2, Pin, Send, Sparkles } from 'lucide-react';
 import type { ChannelConfig, GrowthSettings, MatchItem, PostLogEntry } from '../types';
 import { MatchThumbnail } from './MatchThumbnail';
 
@@ -499,8 +499,8 @@ export function PostComposer({
               disabled={sending || !hasBotToken}
               className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
-              <Send className="w-3.5 h-3.5" />
-              {sending ? 'Broadcasting...' : `Send to ${selectedChannelIds.length} Channel(s)`}
+              {sending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+              {sending ? 'Rendering & Sending...' : `Send to ${selectedChannelIds.length} Channel(s)`}
             </button>
           </div>
         </form>

@@ -4,6 +4,7 @@ import {
   Clock,
   ExternalLink,
   FileCode2,
+  Loader2,
   Plus,
   Radio,
   RefreshCw,
@@ -61,6 +62,10 @@ export function MatchExplorer({
   const [showXmlModal, setShowXmlModal] = useState(false);
   const [xmlDraft, setXmlDraft] = useState('');
   const [xmlError, setXmlError] = useState('');
+  const [busyMatchId, setBusyMatchId] = useState<string | null>(null);
+  const [savingMatch, setSavingMatch] = useState(false);
+  const [importingXml, setImportingXml] = useState(false);
+  const [resettingSample, setResettingSample] = useState(false);
 
   const [newTitle, setNewTitle] = useState('');
   const [newTournament, setNewTournament] = useState('');
@@ -105,31 +110,67 @@ export function MatchExplorer({
 
   const handleAddSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newTitle.trim()) return;
-    await onCreateMatch({
-      title: newTitle,
-      tournament: newTournament || 'International Series',
-      category: newCategory,
-      status: newStatus,
-      link: newLink,
-      thumbnail: newThumbnail,
-      description: newDescription,
-    });
-    setNewTitle('');
-    setNewTournament('');
-    setNewDescription('');
-    setShowAddModal(false);
+    if (!newTitle.trim() || savingMatch) return;
+    setSavingMatch(true);
+    try {
+      await onCreateMatch({
+        title: newTitle,
+        tournament: newTournament || 'International Series',
+        category: newCategory,
+        status: newStatus,
+        link: newLink,
+        thumbnail: newThumbnail,
+        description: newDescription,
+      });
+      setNewTitle('');
+      setNewTournament('');
+      setNewDescription('');
+      setShowAddModal(false);
+    } finally {
+      setSavingMatch(false);
+    }
   };
 
   const handleXmlSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (importingXml) return;
     setXmlError('');
+    setImportingXml(true);
     try {
       await onImportXml(xmlDraft);
       setXmlDraft('');
       setShowXmlModal(false);
     } catch (err) {
       setXmlError(err instanceof Error ? err.message : 'Failed to parse XML');
+    } finally {
+      setImportingXml(false);
+    }
+  };
+
+  const handleStatusChange = async (id: string, status: MatchStatus) => {
+    setBusyMatchId(id);
+    try {
+      await onUpdateMatchStatus(id, status);
+    } finally {
+      setBusyMatchId(null);
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    setBusyMatchId(id);
+    try {
+      await onDeleteMatch(id);
+    } finally {
+      setBusyMatchId(null);
+    }
+  };
+
+  const handleReset = async () => {
+    setResettingSample(true);
+    try {
+      await onResetSample();
+    } finally {
+      setResettingSample(false);
     }
   };
 
@@ -258,10 +299,12 @@ export function MatchExplorer({
             </div>
             <button
               type="button"
-              onClick={onResetSample}
-              className="text-xs font-medium text-teal-700 hover:text-teal-900 underline underline-offset-2 whitespace-nowrap shrink-0 self-start sm:self-auto"
+              onClick={handleReset}
+              disabled={resettingSample}
+              className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-900 underline underline-offset-2 disabled:opacity-50 whitespace-nowrap shrink-0 self-start sm:self-auto"
             >
-              Load Sample Schedule
+              {resettingSample && <Loader2 className="w-3 h-3 animate-spin" />}
+              {resettingSample ? 'Loading Sample...' : 'Load Sample Schedule'}
             </button>
           </div>
         )}
@@ -356,8 +399,9 @@ export function MatchExplorer({
                     <select
                       aria-label={`Change status for ${match.title}`}
                       value={match.status}
-                      onChange={(e) => onUpdateMatchStatus(match.id, e.target.value as MatchStatus)}
-                      className="text-xs bg-white border border-slate-200 rounded-md px-2 py-1.5 text-slate-700 focus:outline-none focus:border-teal-600"
+                      disabled={busyMatchId === match.id}
+                      onChange={(e) => handleStatusChange(match.id, e.target.value as MatchStatus)}
+                      className="text-xs bg-white border border-slate-200 rounded-md px-2 py-1.5 text-slate-700 focus:outline-none focus:border-teal-600 disabled:opacity-50"
                     >
                       <option value="live">Live</option>
                       <option value="upcoming">Upcoming</option>
@@ -374,11 +418,16 @@ export function MatchExplorer({
                     </a>
                     <button
                       type="button"
-                      onClick={() => onDeleteMatch(match.id)}
+                      onClick={() => handleDelete(match.id)}
+                      disabled={busyMatchId === match.id}
                       aria-label="Delete match"
-                      className="p-1.5 text-slate-400 hover:text-red-600 bg-white border border-slate-200 rounded-md"
+                      className="p-1.5 text-slate-400 hover:text-red-600 bg-white border border-slate-200 rounded-md disabled:opacity-50"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      {busyMatchId === match.id ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-700" />
+                      ) : (
+                        <Trash2 className="w-3.5 h-3.5" />
+                      )}
                     </button>
                   </div>
 
@@ -497,9 +546,11 @@ export function MatchExplorer({
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800"
+                  disabled={savingMatch}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-60"
                 >
-                  Save Match
+                  {savingMatch && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  {savingMatch ? 'Saving...' : 'Save Match'}
                 </button>
               </div>
             </form>
@@ -540,9 +591,11 @@ export function MatchExplorer({
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800"
+                  disabled={importingXml}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-60"
                 >
-                  Parse & Import
+                  {importingXml && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  {importingXml ? 'Importing...' : 'Parse & Import'}
                 </button>
               </div>
             </form>

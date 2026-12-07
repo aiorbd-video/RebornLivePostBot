@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { RefreshCw, Send } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CheckCircle2, Loader2, RefreshCw, Send, X, XCircle } from 'lucide-react';
 import { BotStudio } from './components/BotStudio';
 import { ChannelManager } from './components/ChannelManager';
 import { GrowthEngine } from './components/GrowthEngine';
@@ -38,6 +38,40 @@ export default function App() {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [preselectedMatch, setPreselectedMatch] = useState<MatchItem | null>(null);
+  const [actionFeedback, setActionFeedback] = useState<{
+    state: 'running' | 'done' | 'error';
+    text: string;
+  } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const notifyAction = useCallback((state: 'running' | 'done' | 'error', text: string) => {
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setActionFeedback({ state, text });
+    if (state !== 'running') {
+      toastTimerRef.current = window.setTimeout(() => {
+        setActionFeedback(null);
+      }, 3600);
+    }
+  }, []);
+
+  const runTrackedAction = useCallback(
+    async <T,>(runningText: string, doneText: string | ((res: T) => string), fn: () => Promise<T>): Promise<T> => {
+      notifyAction('running', runningText);
+      try {
+        const res = await fn();
+        const msg = typeof doneText === 'function' ? doneText(res) : doneText;
+        notifyAction('done', msg);
+        return res;
+      } catch (err) {
+        notifyAction('error', err instanceof Error ? err.message : 'Action failed');
+        throw err;
+      }
+    },
+    [notifyAction]
+  );
 
   const fetchDashboard = useCallback(async () => {
     try {
@@ -68,9 +102,11 @@ export default function App() {
   const handleSyncRss = async () => {
     setSyncing(true);
     try {
-      const res = await fetch('/api/rss/sync', { method: 'POST' });
-      const data = await res.json();
-      if (data.snapshot) setSnapshot(data.snapshot);
+      await runTrackedAction('Syncing RSS 2.0 feeds...', 'Finished: RSS feeds checked & updated.', async () => {
+        const res = await fetch('/api/rss/sync', { method: 'POST' });
+        const data = await res.json();
+        if (data.snapshot) setSnapshot(data.snapshot);
+      });
     } finally {
       setSyncing(false);
     }
@@ -79,22 +115,29 @@ export default function App() {
   const handlePostMatch = (match: MatchItem) => {
     setPreselectedMatch(match);
     setActiveTab('composer');
+    notifyAction('done', `Loaded "${match.title}" in Post Composer.`);
   };
 
   const handleUpdateMatchStatus = async (id: string, status: MatchStatus) => {
-    const res = await fetch(`/api/matches/${id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ status }),
+    await runTrackedAction(`Updating match status to ${status.toUpperCase()}...`, `Finished: Match marked ${status.toUpperCase()}.`, async () => {
+      const res = await fetch(`/api/matches/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Failed to update status');
+      if (data.snapshot) setSnapshot(data.snapshot);
     });
-    const data = await res.json();
-    if (data.snapshot) setSnapshot(data.snapshot);
   };
 
   const handleDeleteMatch = async (id: string) => {
-    const res = await fetch(`/api/matches/${id}`, { method: 'DELETE' });
-    const data = await res.json();
-    if (data.snapshot) setSnapshot(data.snapshot);
+    await runTrackedAction('Removing match...', 'Finished: Match removed.', async () => {
+      const res = await fetch(`/api/matches/${id}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Failed to remove match');
+      if (data.snapshot) setSnapshot(data.snapshot);
+    });
   };
 
   const handleCreateMatch = async (payload: {
@@ -106,32 +149,39 @@ export default function App() {
     thumbnail: string;
     description: string;
   }) => {
-    const res = await fetch('/api/matches', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+    await runTrackedAction('Saving new match...', `Finished: Added "${payload.title}".`, async () => {
+      const res = await fetch('/api/matches', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Failed to save match');
+      if (data.snapshot) setSnapshot(data.snapshot);
     });
-    const data = await res.json();
-    if (data.snapshot) setSnapshot(data.snapshot);
   };
 
   const handleImportXml = async (xml: string) => {
-    const res = await fetch('/api/rss/parse-xml', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ xml }),
+    await runTrackedAction('Parsing & importing RSS XML...', 'Finished: RSS XML matches imported.', async () => {
+      const res = await fetch('/api/rss/parse-xml', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ xml }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to parse RSS XML');
+      }
+      if (data.snapshot) setSnapshot(data.snapshot);
     });
-    const data = await res.json();
-    if (!res.ok || !data.ok) {
-      throw new Error(data.error || 'Failed to parse RSS XML');
-    }
-    if (data.snapshot) setSnapshot(data.snapshot);
   };
 
   const handleResetSample = async () => {
-    const res = await fetch('/api/matches/reset-sample', { method: 'POST' });
-    const data = await res.json();
-    if (data.snapshot) setSnapshot(data.snapshot);
+    await runTrackedAction('Loading sample fixtures...', 'Finished: Sample match schedule restored.', async () => {
+      const res = await fetch('/api/matches/reset-sample', { method: 'POST' });
+      const data = await res.json();
+      if (data.snapshot) setSnapshot(data.snapshot);
+    });
   };
 
   const handleSendPost = async (payload: {
@@ -145,6 +195,10 @@ export default function App() {
     kind: PostLogEntry['kind'];
     title: string;
   }) => {
+    notifyAction(
+      'running',
+      payload.useWebviewCard ? 'Rendering Webview Card & sending to Telegram...' : 'Sending post to Telegram...'
+    );
     const res = await fetch('/api/telegram/post', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -153,11 +207,18 @@ export default function App() {
     const data = await res.json();
     if (data.snapshot) setSnapshot(data.snapshot);
     if (!res.ok || !data.ok) {
-      return { ok: false, error: data.error || 'Broadcast failed' };
+      const errMsg = data.error || 'Broadcast failed';
+      notifyAction('error', errMsg);
+      return { ok: false, error: errMsg };
     }
     const results = (data.results || []) as Array<{ ok: boolean; error?: string }>;
     const sentCount = results.filter((r) => r.ok).length;
     const firstError = results.find((r) => !r.ok)?.error;
+    if (sentCount > 0) {
+      notifyAction('done', `Finished: Delivered post to ${sentCount} channel(s).`);
+    } else {
+      notifyAction('error', firstError || 'All deliveries failed');
+    }
     return {
       ok: sentCount > 0,
       sentCount,
@@ -166,60 +227,85 @@ export default function App() {
   };
 
   const handleAddChannel = async (payload: Partial<ChannelConfig>) => {
-    const res = await fetch('/api/channels', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+    await runTrackedAction('Adding channel / group...', 'Finished: Channel registered.', async () => {
+      const res = await fetch('/api/channels', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Failed to add channel');
+      if (data.snapshot) setSnapshot(data.snapshot);
     });
-    const data = await res.json();
-    if (data.snapshot) setSnapshot(data.snapshot);
   };
 
   const handleUpdateChannel = async (id: string, updates: Partial<ChannelConfig>) => {
-    const res = await fetch(`/api/channels/${id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updates),
+    await runTrackedAction('Updating channel rule...', 'Finished: Channel settings updated.', async () => {
+      const res = await fetch(`/api/channels/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updates),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Failed to update channel');
+      if (data.snapshot) setSnapshot(data.snapshot);
     });
-    const data = await res.json();
-    if (data.snapshot) setSnapshot(data.snapshot);
   };
 
   const handleDeleteChannel = async (id: string) => {
-    const res = await fetch(`/api/channels/${id}`, { method: 'DELETE' });
-    const data = await res.json();
-    if (data.snapshot) setSnapshot(data.snapshot);
+    await runTrackedAction('Removing channel...', 'Finished: Channel removed.', async () => {
+      const res = await fetch(`/api/channels/${id}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Failed to delete channel');
+      if (data.snapshot) setSnapshot(data.snapshot);
+    });
   };
 
   const handleVerifyChannel = async (id: string) => {
+    notifyAction('running', 'Verifying bot admin access & member count...');
     const res = await fetch(`/api/channels/${id}/verify`, { method: 'POST' });
     const data = await res.json();
     if (data.snapshot) setSnapshot(data.snapshot);
+    if (data.ok) {
+      notifyAction('done', 'Finished: Channel verified & members updated.');
+    } else {
+      notifyAction('error', data.error || 'Verification failed');
+    }
     return { ok: Boolean(data.ok), error: data.error };
   };
 
   const handleSyncAllMembers = async () => {
-    const res = await fetch('/api/channels/sync-members', { method: 'POST' });
-    const data = await res.json();
-    if (!res.ok || !data.ok) throw new Error(data.error || 'Sync failed');
-    if (data.snapshot) setSnapshot(data.snapshot);
+    await runTrackedAction('Syncing member counts from Telegram...', 'Finished: Member counts refreshed.', async () => {
+      const res = await fetch('/api/channels/sync-members', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Sync failed');
+      if (data.snapshot) setSnapshot(data.snapshot);
+    });
   };
 
   const handleDiscoverChannels = async () => {
+    notifyAction('running', 'Scanning Telegram updates for Admin channels...');
     const res = await fetch('/api/channels/discover', { method: 'POST' });
     const data = await res.json();
     if (data.snapshot) setSnapshot(data.snapshot);
+    if (data.ok) {
+      notifyAction('done', `Finished: ${data.added || 0} new channel(s) detected.`);
+    } else {
+      notifyAction('error', data.error || 'Scan failed');
+    }
     return { ok: Boolean(data.ok), added: data.added, removed: data.removed, error: data.error };
   };
 
   const handleSaveGrowthSettings = async (settings: DashboardSnapshot['growth']) => {
-    const res = await fetch('/api/growth/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(settings),
+    await runTrackedAction('Saving growth promotion rules...', 'Finished: Growth rules saved.', async () => {
+      const res = await fetch('/api/growth/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(settings),
+      });
+      const data = await res.json();
+      if (data.snapshot) setSnapshot(data.snapshot);
     });
-    const data = await res.json();
-    if (data.snapshot) setSnapshot(data.snapshot);
   };
 
   const handleCreateCampaign = async (payload: {
@@ -232,29 +318,41 @@ export default function App() {
     sourceChannelIds: string[];
     pinMessage: boolean;
   }) => {
-    const res = await fetch('/api/growth/campaigns', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+    await runTrackedAction('Saving cross-promo campaign...', `Finished: Campaign "${payload.name}" saved.`, async () => {
+      const res = await fetch('/api/growth/campaigns', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Failed to save campaign');
+      if (data.snapshot) setSnapshot(data.snapshot);
     });
-    const data = await res.json();
-    if (data.snapshot) setSnapshot(data.snapshot);
   };
 
   const handleRunCampaign = async (id: string) => {
+    notifyAction('running', 'Launching cross-promo blast across channels...');
     const res = await fetch(`/api/growth/campaigns/${id}/run`, { method: 'POST' });
     const data = await res.json();
     if (data.snapshot) setSnapshot(data.snapshot);
+    if (data.ok) {
+      notifyAction('done', `Finished: Growth blast sent to ${data.sent || 0} channel(s).`);
+    } else {
+      notifyAction('error', data.error || 'Blast failed');
+    }
     return { ok: Boolean(data.ok), sent: data.sent, error: data.error };
   };
 
   const handleDeleteCampaign = async (id: string) => {
-    const res = await fetch(`/api/growth/campaigns/${id}`, { method: 'DELETE' });
-    const data = await res.json();
-    if (data.snapshot) setSnapshot(data.snapshot);
+    await runTrackedAction('Deleting campaign...', 'Finished: Campaign deleted.', async () => {
+      const res = await fetch(`/api/growth/campaigns/${id}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (data.snapshot) setSnapshot(data.snapshot);
+    });
   };
 
   const handleSaveBotConfig = async (payload: Record<string, unknown>) => {
+    notifyAction('running', 'Saving Bot configuration...');
     const res = await fetch('/api/bot/config', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -262,10 +360,16 @@ export default function App() {
     });
     const data = await res.json();
     if (data.snapshot) setSnapshot(data.snapshot);
+    if (data.ok) {
+      notifyAction('done', 'Finished: Bot settings saved.');
+    } else {
+      notifyAction('error', data.error || 'Failed to save config');
+    }
     return { ok: Boolean(data.ok), error: data.error };
   };
 
   const handleTestBotToken = async (token?: string) => {
+    notifyAction('running', 'Verifying Bot Token with Telegram API...');
     const res = await fetch('/api/bot/test', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -273,20 +377,33 @@ export default function App() {
     });
     const data = await res.json();
     if (data.snapshot) setSnapshot(data.snapshot);
+    if (data.ok) {
+      notifyAction('done', `Finished: Verified @${data.bot?.username || 'bot'}.`);
+    } else {
+      notifyAction('error', data.error || 'Verification failed');
+    }
     return { ok: Boolean(data.ok), username: data.bot?.username, error: data.error };
   };
 
   const handleSyncMenu = async () => {
+    notifyAction('running', 'Syncing 3-Line Telegram Menu commands...');
     const res = await fetch('/api/bot/sync-menu', { method: 'POST' });
     const data = await res.json();
     if (data.snapshot) setSnapshot(data.snapshot);
+    if (data.ok) {
+      notifyAction('done', `Finished: Menu synced (${data.adminMenusSynced || 0} admin IDs).`);
+    } else {
+      notifyAction('error', data.error || 'Menu sync failed');
+    }
     return { ok: Boolean(data.ok), adminMenusSynced: data.adminMenusSynced, error: data.error };
   };
 
   const handleClearBotToken = async () => {
-    const res = await fetch('/api/bot/clear-token', { method: 'POST' });
-    const data = await res.json();
-    if (data.snapshot) setSnapshot(data.snapshot);
+    await runTrackedAction('Clearing stored bot token...', 'Finished: Bot token cleared.', async () => {
+      const res = await fetch('/api/bot/clear-token', { method: 'POST' });
+      const data = await res.json();
+      if (data.snapshot) setSnapshot(data.snapshot);
+    });
   };
 
   const meta = TAB_TITLES[activeTab];
@@ -427,6 +544,35 @@ export default function App() {
           )}
         </main>
       </div>
+      {/* Live Running / Finished Action Feedback Toast */}
+      {actionFeedback && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed bottom-5 right-5 z-50 flex items-center gap-2.5 px-4 py-3 rounded-xl shadow-lg border text-xs font-medium max-w-sm ${
+            actionFeedback.state === 'running'
+              ? 'bg-slate-900 text-white border-slate-700'
+              : actionFeedback.state === 'done'
+                ? 'bg-emerald-950 text-emerald-50 border-emerald-700'
+                : 'bg-red-950 text-red-50 border-red-700'
+          }`}
+        >
+          {actionFeedback.state === 'running' && <Loader2 className="w-4 h-4 text-teal-300 animate-spin shrink-0" />}
+          {actionFeedback.state === 'done' && <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />}
+          {actionFeedback.state === 'error' && <XCircle className="w-4 h-4 text-red-400 shrink-0" />}
+          <span className="leading-snug">{actionFeedback.text}</span>
+          {actionFeedback.state !== 'running' && (
+            <button
+              type="button"
+              onClick={() => setActionFeedback(null)}
+              aria-label="Dismiss notification"
+              className="ml-1 text-white/60 hover:text-white shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

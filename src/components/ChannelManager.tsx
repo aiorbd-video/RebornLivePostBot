@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { CheckCircle2, Plus, Radar, RefreshCw, ShieldCheck, Trash2, Users } from 'lucide-react';
+import { CheckCircle2, Loader2, Plus, Radar, RefreshCw, ShieldCheck, Trash2, Users } from 'lucide-react';
 import type { ChannelConfig, ChannelRole, ChatKind, FeedFilterMode } from '../types';
 
 interface ChannelManagerProps {
@@ -33,6 +33,8 @@ export function ChannelManager({
   const [adding, setAdding] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [discovering, setDiscovering] = useState(false);
+  const [verifyingId, setVerifyingId] = useState<string | null>(null);
+  const [busyChannelId, setBusyChannelId] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const handleCreate = async (e: React.FormEvent) => {
@@ -63,13 +65,36 @@ export function ChannelManager({
   };
 
   const handleVerify = async (id: string) => {
+    setVerifyingId(id);
     setStatusMsg(null);
-    const res = await onVerifyChannel(id);
-    setStatusMsg(
-      res.ok
-        ? { ok: true, text: 'Verified Telegram chat & refreshed live member count.' }
-        : { ok: false, text: res.error || 'Could not reach chat. Make sure bot is Admin.' }
-    );
+    try {
+      const res = await onVerifyChannel(id);
+      setStatusMsg(
+        res.ok
+          ? { ok: true, text: 'Verified Telegram chat & refreshed live member count.' }
+          : { ok: false, text: res.error || 'Could not reach chat. Make sure bot is Admin.' }
+      );
+    } finally {
+      setVerifyingId(null);
+    }
+  };
+
+  const handleRowUpdate = async (id: string, updates: Parameters<typeof onUpdateChannel>[1]) => {
+    setBusyChannelId(id);
+    try {
+      await onUpdateChannel(id, updates);
+    } finally {
+      setBusyChannelId(null);
+    }
+  };
+
+  const handleRowDelete = async (id: string) => {
+    setBusyChannelId(id);
+    try {
+      await onDeleteChannel(id);
+    } finally {
+      setBusyChannelId(null);
+    }
   };
 
   const handleSyncAll = async () => {
@@ -290,8 +315,9 @@ export function ChannelManager({
                         <select
                           aria-label="Feed status filter"
                           value={ch.feedFilter}
-                          onChange={(e) => onUpdateChannel(ch.id, { feedFilter: e.target.value as FeedFilterMode })}
-                          className="text-xs border border-slate-200 rounded px-2 py-1 bg-white"
+                          disabled={busyChannelId === ch.id}
+                          onChange={(e) => handleRowUpdate(ch.id, { feedFilter: e.target.value as FeedFilterMode })}
+                          className="text-xs border border-slate-200 rounded px-2 py-1 bg-white disabled:opacity-50"
                         >
                           <option value="all">All</option>
                           <option value="live">Live</option>
@@ -300,8 +326,9 @@ export function ChannelManager({
                         <select
                           aria-label="Category filter"
                           value={ch.categoryFilter}
-                          onChange={(e) => onUpdateChannel(ch.id, { categoryFilter: e.target.value })}
-                          className="text-xs border border-slate-200 rounded px-2 py-1 bg-white"
+                          disabled={busyChannelId === ch.id}
+                          onChange={(e) => handleRowUpdate(ch.id, { categoryFilter: e.target.value })}
+                          className="text-xs border border-slate-200 rounded px-2 py-1 bg-white disabled:opacity-50"
                         >
                           <option value="all">All</option>
                           <option value="cricket">Cricket</option>
@@ -321,21 +348,23 @@ export function ChannelManager({
                     <td className="py-3 px-3">
                       <button
                         type="button"
-                        onClick={() => onUpdateChannel(ch.id, { autoPost: !ch.autoPost })}
-                        className={`px-2.5 py-1 rounded text-[11px] font-medium whitespace-nowrap ${
+                        disabled={busyChannelId === ch.id}
+                        onClick={() => handleRowUpdate(ch.id, { autoPost: !ch.autoPost })}
+                        className={`px-2.5 py-1 rounded text-[11px] font-medium whitespace-nowrap disabled:opacity-50 ${
                           ch.autoPost
                             ? 'bg-teal-50 text-teal-800 border border-teal-200'
                             : 'bg-slate-100 text-slate-500 border border-slate-200'
                         }`}
                       >
-                        {ch.autoPost ? 'Active' : 'Paused'}
+                        {busyChannelId === ch.id ? 'Updating...' : ch.autoPost ? 'Active' : 'Paused'}
                       </button>
                     </td>
                     <td className="py-3 px-3">
                       <button
                         type="button"
-                        onClick={() => onUpdateChannel(ch.id, { attachGrowthPromo: !ch.attachGrowthPromo })}
-                        className={`px-2.5 py-1 rounded text-[11px] font-medium whitespace-nowrap ${
+                        disabled={busyChannelId === ch.id}
+                        onClick={() => handleRowUpdate(ch.id, { attachGrowthPromo: !ch.attachGrowthPromo })}
+                        className={`px-2.5 py-1 rounded text-[11px] font-medium whitespace-nowrap disabled:opacity-50 ${
                           ch.attachGrowthPromo
                             ? 'bg-sky-50 text-sky-800 border border-sky-200'
                             : 'bg-slate-100 text-slate-500 border border-slate-200'
@@ -349,20 +378,29 @@ export function ChannelManager({
                         <button
                           type="button"
                           onClick={() => handleVerify(ch.id)}
-                          disabled={!hasBotToken}
+                          disabled={!hasBotToken || verifyingId === ch.id}
                           title="Verify via Telegram API"
                           className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 rounded hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap"
                         >
-                          <ShieldCheck className="w-3.5 h-3.5 text-teal-700" />
-                          Verify
+                          {verifyingId === ch.id ? (
+                            <Loader2 className="w-3.5 h-3.5 text-teal-700 animate-spin" />
+                          ) : (
+                            <ShieldCheck className="w-3.5 h-3.5 text-teal-700" />
+                          )}
+                          {verifyingId === ch.id ? 'Verifying...' : 'Verify'}
                         </button>
                         <button
                           type="button"
-                          onClick={() => onDeleteChannel(ch.id)}
+                          onClick={() => handleRowDelete(ch.id)}
+                          disabled={busyChannelId === ch.id}
                           aria-label={`Remove ${ch.name}`}
-                          className="p-1.5 text-slate-400 hover:text-red-600 border border-slate-200 rounded"
+                          className="p-1.5 text-slate-400 hover:text-red-600 border border-slate-200 rounded disabled:opacity-40"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          {busyChannelId === ch.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-700" />
+                          ) : (
+                            <Trash2 className="w-3.5 h-3.5" />
+                          )}
                         </button>
                       </div>
                     </td>

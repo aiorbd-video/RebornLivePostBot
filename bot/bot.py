@@ -1,7 +1,10 @@
-import os
-import json
+import asyncio
+import gc
 import html
+import io
+import json
 import logging
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -23,7 +26,7 @@ from telegram import (
     ReplyKeyboardMarkup,
     Update,
 )
-from telegram.constants import ParseMode
+from telegram.constants import ChatAction, ParseMode
 from telegram.error import Forbidden
 from telegram.ext import (
     Application,
@@ -35,7 +38,7 @@ from telegram.ext import (
     filters,
 )
 
-from card_renderer import render_match_card
+from card_renderer import render_match_card_bytes
 
 load_dotenv()
 
@@ -58,6 +61,8 @@ RSS_UPCOMING_URL = os.getenv("RSS_UPCOMING_URL", f"{RSS_BASE_URL}/rss-upcoming.x
 POLL_INTERVAL = max(30, int(os.getenv("POLL_INTERVAL_SECONDS", "90")))
 BDT_TZ = pytz.timezone("Asia/Dhaka")
 STATE_FILE = Path(__file__).parent / "bot_state.json"
+MAX_THUMB_BYTES = 4 * 1024 * 1024  # Cap remote thumbnail downloads at 4MB to protect VPS RAM
+CARD_RENDER_SEMAPHORE = asyncio.Semaphore(1)  # Serialize Pillow renders so concurrent clicks never spike RAM
 
 
 def default_state() -> Dict[str, Any]:
@@ -330,34 +335,58 @@ async def _fetch_thumbnail_bytes(url: str) -> Optional[bytes]:
         async with httpx.AsyncClient(timeout=8, follow_redirects=True) as client:
             resp = await client.get(url)
             if resp.status_code == 200 and resp.content:
+                if len(resp.content) > MAX_THUMB_BYTES:
+                    logger.warning("Skipping oversized thumbnail (%d bytes) to preserve VPS RAM", len(resp.content))
+                    return None
                 return resp.content
     except Exception:
         return None
     return None
 
 
-async def send_match_to_chat(bot: Any, chat_id: str, match: Dict[str, Any], channel: Optional[Dict[str, Any]] = None) -> bool:
+async def build_match_card_once(match: Dict[str, Any]) -> Optional[bytes]:
+    """Renders the Webview match card ONCE inside a semaphore lock so multiple channels share 1 buffer."""
+    if not STATE.get("use_webview_card", True):
+        return None
+    async with CARD_RENDER_SEMAPHORE:
+        try:
+            thumb_bytes = await _fetch_thumbnail_bytes(match.get("thumbnail", ""))
+            return await asyncio.to_thread(render_match_card_bytes, match, thumb_bytes)
+        except Exception as exc:
+            logger.warning("Webview card render fallback: %s", exc)
+            return None
+
+
+async def send_match_to_chat(
+    bot: Any,
+    chat_id: str,
+    match: Dict[str, Any],
+    channel: Optional[Dict[str, Any]] = None,
+    card_bytes: Optional[bytes] = None,
+) -> bool:
     caption = build_match_caption(match, channel)
     markup = build_match_keyboard(match, channel)
     thumb = match.get("thumbnail", "")
     use_card = STATE.get("use_webview_card", True)
     try:
         if use_card:
-            try:
-                thumb_bytes = await _fetch_thumbnail_bytes(thumb)
-                card_io = render_match_card(match, thumb_bytes)
-                await bot.send_photo(
-                    chat_id=chat_id,
-                    photo=card_io,
-                    caption=caption,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=markup,
-                )
-                STATE["total_posts_sent"] = STATE.get("total_posts_sent", 0) + 1
-                save_state(STATE)
-                return True
-            except Exception as card_exc:
-                logger.warning("Webview card render fallback for %s: %s", chat_id, card_exc)
+            rendered = card_bytes if card_bytes is not None else await build_match_card_once(match)
+            if rendered:
+                bio = io.BytesIO(rendered)
+                bio.name = "match-card.jpg"
+                try:
+                    await bot.send_photo(
+                        chat_id=chat_id,
+                        photo=bio,
+                        caption=caption,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=markup,
+                    )
+                    STATE["total_posts_sent"] = STATE.get("total_posts_sent", 0) + 1
+                    save_state(STATE)
+                    return True
+                finally:
+                    bio.close()
 
         if thumb.startswith("http"):
             await bot.send_photo(
@@ -560,46 +589,69 @@ async def cmd_mychannels(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 async def cmd_live(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user(update)
-    matches = await fetch_rss_matches(RSS_LIVE_URL)
-    live_only = [m for m in matches if m["status"] == "live"] or matches
-    await update.message.reply_text(
-        format_match_list(live_only, "🔴 Live Matches Now"),
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
-    )
+    await update.effective_chat.send_action(ChatAction.TYPING)
+    status_msg = await update.message.reply_text("⏳ <b>Checking Live Matches...</b>", parse_mode=ParseMode.HTML)
+    try:
+        matches = await fetch_rss_matches(RSS_LIVE_URL)
+        live_only = [m for m in matches if m["status"] == "live"] or matches
+        await status_msg.edit_text(
+            format_match_list(live_only, "🔴 Live Matches Now") + "\n\n✅ <i>Feed updated</i>",
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+    except Exception as exc:
+        await status_msg.edit_text(f"❌ Failed to load Live feed: {html.escape(str(exc))}", parse_mode=ParseMode.HTML)
 
 
 async def cmd_upcoming(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user(update)
-    matches = await fetch_rss_matches(RSS_UPCOMING_URL)
-    upcoming_only = [m for m in matches if m["status"] == "upcoming"] or matches
-    await update.message.reply_text(
-        format_match_list(upcoming_only, "⏰ Upcoming Matches (BDT)"),
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
-    )
+    await update.effective_chat.send_action(ChatAction.TYPING)
+    status_msg = await update.message.reply_text("⏳ <b>Checking Upcoming Matches...</b>", parse_mode=ParseMode.HTML)
+    try:
+        matches = await fetch_rss_matches(RSS_UPCOMING_URL)
+        upcoming_only = [m for m in matches if m["status"] == "upcoming"] or matches
+        await status_msg.edit_text(
+            format_match_list(upcoming_only, "⏰ Upcoming Matches (BDT)") + "\n\n✅ <i>Feed updated</i>",
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+    except Exception as exc:
+        await status_msg.edit_text(f"❌ Failed to load Upcoming feed: {html.escape(str(exc))}", parse_mode=ParseMode.HTML)
 
 
 async def cmd_ended(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user(update)
-    matches = await fetch_rss_matches()
-    ended = [m for m in matches if m["status"] == "ended"] + STATE.get("ended_archive", [])
-    await update.message.reply_text(
-        format_match_list(ended[:15], "🏁 Recently Ended Matches"),
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
-    )
+    await update.effective_chat.send_action(ChatAction.TYPING)
+    status_msg = await update.message.reply_text("⏳ <b>Checking Ended Matches...</b>", parse_mode=ParseMode.HTML)
+    try:
+        matches = await fetch_rss_matches()
+        ended = [m for m in matches if m["status"] == "ended"] + STATE.get("ended_archive", [])
+        await status_msg.edit_text(
+            format_match_list(ended[:15], "🏁 Recently Ended Matches") + "\n\n✅ <i>Completed</i>",
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+    except Exception as exc:
+        await status_msg.edit_text(f"❌ Failed to check ended matches: {html.escape(str(exc))}", parse_mode=ParseMode.HTML)
 
 
 async def cmd_category(update: Update, context: ContextTypes.DEFAULT_TYPE, category: str) -> None:
     track_user(update)
-    matches = await fetch_rss_matches(f"{RSS_ALL_URL}?category={category}")
-    filtered = [m for m in matches if category in m["category"].lower() or category in m["title"].lower()]
-    await update.message.reply_text(
-        format_match_list(filtered, f"{sport_emoji(category)} {category.title()} Matches"),
+    await update.effective_chat.send_action(ChatAction.TYPING)
+    status_msg = await update.message.reply_text(
+        f"⏳ <b>Loading {html.escape(category.title())} matches...</b>",
         parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
     )
+    try:
+        matches = await fetch_rss_matches(f"{RSS_ALL_URL}?category={category}")
+        filtered = [m for m in matches if category in m["category"].lower() or category in m["title"].lower()]
+        await status_msg.edit_text(
+            format_match_list(filtered, f"{sport_emoji(category)} {category.title()} Matches") + "\n\n✅ <i>Completed</i>",
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+    except Exception as exc:
+        await status_msg.edit_text(f"❌ Error loading matches: {html.escape(str(exc))}", parse_mode=ParseMode.HTML)
 
 
 async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -608,6 +660,11 @@ async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not query:
         await update.message.reply_text("Usage: <code>/search team_or_tournament</code>", parse_mode=ParseMode.HTML)
         return
+    await update.effective_chat.send_action(ChatAction.TYPING)
+    status_msg = await update.message.reply_text(
+        f"⏳ <b>Searching matches for</b> <code>{html.escape(query)}</code>...",
+        parse_mode=ParseMode.HTML,
+    )
     all_matches = await fetch_rss_matches() + STATE.get("ended_archive", [])
     results = [
         m for m in all_matches
@@ -616,8 +673,8 @@ async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         or query in m["category"].lower()
         or query in m.get("description", "").lower()
     ]
-    await update.message.reply_text(
-        format_match_list(results, f"Search Results: {query}"),
+    await status_msg.edit_text(
+        format_match_list(results, f"Search Results: {query}") + "\n\n✅ <i>Search complete</i>",
         parse_mode=ParseMode.HTML,
         disable_web_page_preview=True,
     )
@@ -762,35 +819,66 @@ async def cmd_post(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_admin(update.effective_user.id):
         return
     query = " ".join(context.args).strip().lower()
+    status_msg = await update.message.reply_text("⏳ <b>Running:</b> Fetching feed & preparing match card...", parse_mode=ParseMode.HTML)
     matches = await fetch_rss_matches()
     target_match = next(
         (m for m in matches if not query or query in m["title"].lower() or query in m["tournament"].lower()),
         None,
     )
     if not target_match:
-        await update.message.reply_text("No matching match found in feed.")
+        await status_msg.edit_text("❌ No matching match found in feed.")
         return
+    active_channels = [c for c in STATE.get("channels", []) if c.get("admin_active", True)]
+    if not active_channels:
+        await status_msg.edit_text("⚠️ No active Admin channels connected yet.")
+        return
+
+    await status_msg.edit_text(
+        f"⏳ <b>Running:</b> Rendering Webview card once & posting to {len(active_channels)} channel(s)...",
+        parse_mode=ParseMode.HTML,
+    )
+    card_bytes = await build_match_card_once(target_match)
     sent = 0
-    for ch in STATE.get("channels", []):
-        if not ch.get("admin_active", True):
-            continue
-        if await send_match_to_chat(context.bot, ch["chat_id"], target_match, ch):
+    for ch in active_channels:
+        if await send_match_to_chat(context.bot, ch["chat_id"], target_match, ch, card_bytes=card_bytes):
             sent += 1
-    await update.message.reply_text(f"Posted <b>{html.escape(target_match['title'])}</b> to {sent} channel(s).", parse_mode=ParseMode.HTML)
+    del card_bytes
+    gc.collect()
+    await status_msg.edit_text(
+        f"✅ <b>Finished!</b> Posted <b>{html.escape(target_match['title'])}</b> to <b>{sent}/{len(active_channels)}</b> channel(s).",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 async def cmd_postlive(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_admin(update.effective_user.id):
         return
+    status_msg = await update.message.reply_text("⏳ <b>Running:</b> Fetching LIVE matches...", parse_mode=ParseMode.HTML)
     matches = [m for m in await fetch_rss_matches(RSS_LIVE_URL) if m["status"] == "live"]
+    active_channels = [c for c in STATE.get("channels", []) if c.get("admin_active", True)]
+    if not matches:
+        await status_msg.edit_text("ℹ️ No LIVE matches found right now.")
+        return
+    if not active_channels:
+        await status_msg.edit_text("⚠️ No active Admin channels connected yet.")
+        return
+
     sent = 0
-    for match in matches:
-        for ch in STATE.get("channels", []):
-            if not ch.get("admin_active", True):
-                continue
-            if await send_match_to_chat(context.bot, ch["chat_id"], match, ch):
+    for idx, match in enumerate(matches, start=1):
+        await status_msg.edit_text(
+            f"⏳ <b>Running ({idx}/{len(matches)}):</b> Rendering card once & delivering <b>{html.escape(match['title'])}</b>...",
+            parse_mode=ParseMode.HTML,
+        )
+        card_bytes = await build_match_card_once(match)
+        for ch in active_channels:
+            if await send_match_to_chat(context.bot, ch["chat_id"], match, ch, card_bytes=card_bytes):
                 sent += 1
-    await update.message.reply_text(f"Broadcasted {len(matches)} live match(es) across channels ({sent} deliveries).")
+        del card_bytes
+    gc.collect()
+    await status_msg.edit_text(
+        f"✅ <b>Finished!</b> Broadcasted <b>{len(matches)}</b> live match(es) ({sent} channel deliveries).",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 async def cmd_promote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -802,10 +890,13 @@ async def cmd_promote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     invite_link, promo_text = [part.strip() for part in raw.split("|", 1)]
     markup = InlineKeyboardMarkup([[InlineKeyboardButton("🚀 Join Channel / Group", url=invite_link)]])
+    active_channels = [c for c in STATE.get("channels", []) if c.get("admin_active", True)]
+    status_msg = await update.message.reply_text(
+        f"⏳ <b>Running:</b> Sending growth promo to {len(active_channels)} channel(s)...",
+        parse_mode=ParseMode.HTML,
+    )
     sent = 0
-    for ch in STATE.get("channels", []):
-        if not ch.get("admin_active", True):
-            continue
+    for ch in active_channels:
         try:
             await context.bot.send_message(
                 chat_id=ch["chat_id"],
@@ -816,7 +907,10 @@ async def cmd_promote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             sent += 1
         except Exception as exc:
             logger.error("Promo failed for %s: %s", ch["chat_id"], exc)
-    await update.message.reply_text(f"Growth promo sent to {sent} channel(s).")
+    await status_msg.edit_text(
+        f"✅ <b>Finished!</b> Growth promo delivered to <b>{sent}/{len(active_channels)}</b> channel(s).",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 async def cmd_autopost(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1024,25 +1118,44 @@ async def handle_text_or_media(update: Update, context: ContextTypes.DEFAULT_TYP
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user(update)
     query = update.callback_query
-    await query.answer()
     data = query.data or ""
     user_id = query.from_user.id
 
-    if data == "menu:live":
-        matches = [m for m in await fetch_rss_matches(RSS_LIVE_URL) if m["status"] == "live"]
-        await query.message.reply_text(format_match_list(matches, "🔴 Live Matches"), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-    elif data == "menu:upcoming":
-        matches = [m for m in await fetch_rss_matches(RSS_UPCOMING_URL) if m["status"] == "upcoming"]
-        await query.message.reply_text(format_match_list(matches, "⏰ Upcoming Matches"), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-    elif data == "menu:ended":
-        ended = [m for m in await fetch_rss_matches() if m["status"] == "ended"] + STATE.get("ended_archive", [])
-        await query.message.reply_text(format_match_list(ended[:15], "🏁 Ended Matches"), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-    elif data == "menu:cricket":
-        matches = await fetch_rss_matches(f"{RSS_ALL_URL}?category=cricket")
-        await query.message.reply_text(format_match_list(matches, "🏏 Cricket Matches"), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-    elif data == "menu:football":
-        matches = await fetch_rss_matches(f"{RSS_ALL_URL}?category=football")
-        await query.message.reply_text(format_match_list(matches, "⚽ Football Matches"), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+    # Immediate toast acknowledgement so every button tap clearly registers right away
+    if data.startswith("menu:"):
+        await query.answer("⏳ Fetching latest matches...")
+    elif data in ("admin:postlive", "bc:send"):
+        await query.answer("⏳ Running broadcast...")
+    elif data.startswith(("uch:", "admin:", "bc:")):
+        await query.answer("⏳ Processing...")
+    else:
+        await query.answer()
+
+    if data in ("menu:live", "menu:upcoming", "menu:ended", "menu:cricket", "menu:football"):
+        progress = await query.message.reply_text("⏳ <b>Loading matches from RSS feed...</b>", parse_mode=ParseMode.HTML)
+        try:
+            if data == "menu:live":
+                matches = [m for m in await fetch_rss_matches(RSS_LIVE_URL) if m["status"] == "live"]
+                heading = "🔴 Live Matches"
+            elif data == "menu:upcoming":
+                matches = [m for m in await fetch_rss_matches(RSS_UPCOMING_URL) if m["status"] == "upcoming"]
+                heading = "⏰ Upcoming Matches"
+            elif data == "menu:ended":
+                matches = ([m for m in await fetch_rss_matches() if m["status"] == "ended"] + STATE.get("ended_archive", []))[:15]
+                heading = "🏁 Ended Matches"
+            elif data == "menu:cricket":
+                matches = await fetch_rss_matches(f"{RSS_ALL_URL}?category=cricket")
+                heading = "🏏 Cricket Matches"
+            else:
+                matches = await fetch_rss_matches(f"{RSS_ALL_URL}?category=football")
+                heading = "⚽ Football Matches"
+            await progress.edit_text(
+                format_match_list(matches, heading) + "\n\n✅ <i>Updated just now</i>",
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+        except Exception as exc:
+            await progress.edit_text(f"❌ Could not fetch feed: {html.escape(str(exc))}", parse_mode=ParseMode.HTML)
     elif data == "user:addchannel_guide":
         bot_username = context.bot.username or "RebornLiveBot"
         await query.message.reply_text(
@@ -1068,7 +1181,16 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             else:
                 ch["category_filter"] = val
             save_state(STATE)
-            await query.message.edit_reply_markup(reply_markup=build_user_channel_keyboard(target_id, ch))
+            admin_flag = "✅ Admin Active" if ch.get("admin_active", True) else "⛔ Admin Removed"
+            post_flag = "Auto-Post ON" if ch.get("auto_post", True) else "Paused"
+            await query.message.edit_text(
+                f"📺 <b>{html.escape(ch['title'])}</b> (<code>{html.escape(str(ch['chat_id']))}</code>)\n"
+                f"Status: {admin_flag} · {post_flag}\n"
+                f"Members: <b>{ch.get('members', 0):,}</b> · Feed: <code>{ch.get('status_filter', 'all')} / {ch.get('category_filter', 'all')}</code>\n"
+                f"✅ <i>Filter saved ({val})</i>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_user_channel_keyboard(target_id, ch),
+            )
         elif action in ("pause", "resume", "del") and len(parts) >= 3:
             target_id = parts[2]
             ch = next((c for c in STATE.get("channels", []) if str(c.get("chat_id")) == target_id), None)
@@ -1082,7 +1204,16 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             else:
                 ch["auto_post"] = (action == "resume")
                 save_state(STATE)
-                await query.message.edit_reply_markup(reply_markup=build_user_channel_keyboard(target_id, ch))
+                admin_flag = "✅ Admin Active" if ch.get("admin_active", True) else "⛔ Admin Removed"
+                post_flag = "Auto-Post ON" if ch.get("auto_post", True) else "Paused"
+                await query.message.edit_text(
+                    f"📺 <b>{html.escape(ch['title'])}</b> (<code>{html.escape(str(ch['chat_id']))}</code>)\n"
+                    f"Status: {admin_flag} · {post_flag}\n"
+                    f"Members: <b>{ch.get('members', 0):,}</b> · Feed: <code>{ch.get('status_filter', 'all')} / {ch.get('category_filter', 'all')}</code>\n"
+                    f"✅ <i>{'Resumed' if ch['auto_post'] else 'Paused'}</i>",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=build_user_channel_keyboard(target_id, ch),
+                )
 
     # Broadcast Ad Wizard Callbacks
     elif data.startswith("bc:") and is_admin(user_id):
@@ -1116,10 +1247,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             if not wiz:
                 await query.message.reply_text("Broadcast session expired. Run /broadcast again.")
                 return
-            await query.message.edit_text("⏳ Sending Broadcast Ad...")
+            await query.message.edit_text("⏳ <b>Running:</b> Delivering Broadcast Ad to recipients...", parse_mode=ParseMode.HTML)
             stats = await execute_broadcast(context, wiz)
-            await query.message.reply_text(
-                f"✅ <b>Broadcast Ad Completed!</b>\n\n"
+            await query.message.edit_text(
+                f"✅ <b>Broadcast Ad Finished!</b>\n\n"
                 f"• Delivered: <b>{stats['sent']}</b>\n"
                 f"• Failed / Blocked: <b>{stats['failed']}</b>",
                 parse_mode=ParseMode.HTML,
@@ -1134,15 +1265,24 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         elif data == "admin:toggle_auto":
             STATE["auto_post"] = not STATE.get("auto_post", False)
             save_state(STATE)
-            await query.message.edit_reply_markup(reply_markup=build_admin_panel_keyboard())
-            await query.message.reply_text(f"Auto-post is now <b>{'ON' if STATE['auto_post'] else 'OFF'}</b>.", parse_mode=ParseMode.HTML)
+            await query.message.edit_text(
+                f"<b>🛠 Full-Control Admin Command Center</b>\n\n"
+                f"• Global Auto-Post: <b>{'ON' if STATE['auto_post'] else 'OFF (Safe Mode)'}</b>\n"
+                f"• Webview Card Design: <b>{'ON (1200×675 Visual Card)' if STATE.get('use_webview_card', True) else 'OFF'}</b>\n"
+                f"✅ <i>Updated Auto-Post setting</i>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_admin_panel_keyboard(),
+            )
         elif data == "admin:toggle_card":
             STATE["use_webview_card"] = not STATE.get("use_webview_card", True)
             save_state(STATE)
-            await query.message.edit_reply_markup(reply_markup=build_admin_panel_keyboard())
-            await query.message.reply_text(
-                f"Webview Match Card posting is now <b>{'ON (1200×675 Design)' if STATE['use_webview_card'] else 'OFF'}</b>.",
+            await query.message.edit_text(
+                f"<b>🛠 Full-Control Admin Command Center</b>\n\n"
+                f"• Global Auto-Post: <b>{'ON' if STATE.get('auto_post') else 'OFF (Safe Mode)'}</b>\n"
+                f"• Webview Card Design: <b>{'ON (1200×675 Visual Card)' if STATE['use_webview_card'] else 'OFF (Raw Thumb)'}</b>\n"
+                f"✅ <i>Updated Card Design setting</i>",
                 parse_mode=ParseMode.HTML,
+                reply_markup=build_admin_panel_keyboard(),
             )
         elif data == "admin:autopost_on":
             STATE["auto_post"] = True
@@ -1158,24 +1298,40 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 if str(ch.get("chat_id")) == target_id:
                     ch["auto_post"] = False
             save_state(STATE)
-            await query.message.reply_text(f"⏸ Paused auto-posting for <code>{html.escape(target_id)}</code>.", parse_mode=ParseMode.HTML)
+            await query.message.reply_text(f"⏸ <b>Finished:</b> Paused auto-posting for <code>{html.escape(target_id)}</code>.", parse_mode=ParseMode.HTML)
         elif data.startswith("admin:resume_ch:"):
             target_id = data.split("admin:resume_ch:", 1)[1]
             for ch in STATE.get("channels", []):
                 if str(ch.get("chat_id")) == target_id:
                     ch["auto_post"] = True
             save_state(STATE)
-            await query.message.reply_text(f"▶️ Resumed auto-posting for <code>{html.escape(target_id)}</code>.", parse_mode=ParseMode.HTML)
+            await query.message.reply_text(f"▶️ <b>Finished:</b> Resumed auto-posting for <code>{html.escape(target_id)}</code>.", parse_mode=ParseMode.HTML)
         elif data == "admin:postlive":
+            progress = await query.message.reply_text("⏳ <b>Running:</b> Fetching LIVE matches...", parse_mode=ParseMode.HTML)
             matches = [m for m in await fetch_rss_matches(RSS_LIVE_URL) if m["status"] == "live"]
+            active_channels = [c for c in STATE.get("channels", []) if c.get("admin_active", True)]
+            if not matches:
+                await progress.edit_text("ℹ️ No LIVE matches found right now.")
+                return
+            if not active_channels:
+                await progress.edit_text("⚠️ No active Admin channels connected yet.")
+                return
             sent = 0
-            for match in matches:
-                for ch in STATE.get("channels", []):
-                    if not ch.get("admin_active", True):
-                        continue
-                    if await send_match_to_chat(context.bot, ch["chat_id"], match, ch):
+            for idx, match in enumerate(matches, start=1):
+                await progress.edit_text(
+                    f"⏳ <b>Running ({idx}/{len(matches)}):</b> Rendering card once & sending <b>{html.escape(match['title'])}</b>...",
+                    parse_mode=ParseMode.HTML,
+                )
+                card_bytes = await build_match_card_once(match)
+                for ch in active_channels:
+                    if await send_match_to_chat(context.bot, ch["chat_id"], match, ch, card_bytes=card_bytes):
                         sent += 1
-            await query.message.reply_text(f"Sent {len(matches)} live matches ({sent} deliveries).")
+                del card_bytes
+            gc.collect()
+            await progress.edit_text(
+                f"✅ <b>Finished!</b> Sent <b>{len(matches)}</b> live match(es) ({sent} channel deliveries).",
+                parse_mode=ParseMode.HTML,
+            )
         elif data == "admin:channels":
             lines = [
                 f"• {c['title']} ({c['chat_id']}) — {c.get('members', 0):,} members "
@@ -1331,6 +1487,7 @@ async def rss_autopost_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         if not should_post or status == "ended":
             continue
 
+        target_channels = []
         for ch in channels:
             s_filter = ch.get("status_filter", "all")
             c_filter = ch.get("category_filter", "all")
@@ -1338,7 +1495,13 @@ async def rss_autopost_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 continue
             if c_filter != "all" and c_filter != match["category"]:
                 continue
-            await send_match_to_chat(context.bot, ch["chat_id"], match, ch)
+            target_channels.append(ch)
+
+        if target_channels:
+            card_bytes = await build_match_card_once(match)
+            for ch in target_channels:
+                await send_match_to_chat(context.bot, ch["chat_id"], match, ch, card_bytes=card_bytes)
+            del card_bytes
 
         posted[guid] = {
             "status": status,
@@ -1354,6 +1517,7 @@ async def rss_autopost_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
     if changed:
         save_state(STATE)
+    gc.collect()
 
 
 async def post_init(app: Application) -> None:

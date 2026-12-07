@@ -637,6 +637,11 @@ function wrapTextLines(text: string, maxChars: number, maxLines: number): string
   return lines;
 }
 
+const MAX_THUMB_BYTES = 4 * 1024 * 1024;
+const MAX_CARD_CACHE = 8;
+const cardPngCache = new Map<string, Buffer>();
+const cardInFlight = new Map<string, Promise<Buffer>>();
+
 async function resolveImageDataUri(thumbnailUrl: string): Promise<string | null> {
   if (!thumbnailUrl) return null;
   try {
@@ -654,8 +659,12 @@ async function resolveImageDataUri(thumbnailUrl: string): Promise<string | null>
       const resp = await fetch(thumbnailUrl, { signal: controller.signal });
       clearTimeout(timer);
       if (resp.ok) {
+        const contentLen = Number(resp.headers.get('content-length') || 0);
+        if (contentLen > MAX_THUMB_BYTES) return null;
         const ctype = resp.headers.get('content-type')?.split(';')[0] || 'image/jpeg';
-        const buf = Buffer.from(await resp.arrayBuffer());
+        const ab = await resp.arrayBuffer();
+        if (ab.byteLength > MAX_THUMB_BYTES) return null;
+        const buf = Buffer.from(ab);
         return `data:${ctype};base64,${buf.toString('base64')}`;
       }
     }
@@ -666,6 +675,36 @@ async function resolveImageDataUri(thumbnailUrl: string): Promise<string | null>
 }
 
 async function renderMatchCardPng(match: MatchItem): Promise<Buffer> {
+  const cacheKey = `${match.id}|${match.status}|${match.title}|${match.tournament}|${match.bdtTime}|${match.thumbnail}`;
+  const cached = cardPngCache.get(cacheKey);
+  if (cached) {
+    cardPngCache.delete(cacheKey);
+    cardPngCache.set(cacheKey, cached);
+    return cached;
+  }
+
+  const inflight = cardInFlight.get(cacheKey);
+  if (inflight) return inflight;
+
+  const task = (async () => {
+    try {
+      const png = await _renderMatchCardPngUncached(match);
+      if (cardPngCache.size >= MAX_CARD_CACHE) {
+        const oldestKey = cardPngCache.keys().next().value;
+        if (oldestKey) cardPngCache.delete(oldestKey);
+      }
+      cardPngCache.set(cacheKey, png);
+      return png;
+    } finally {
+      cardInFlight.delete(cacheKey);
+    }
+  })();
+
+  cardInFlight.set(cacheKey, task);
+  return task;
+}
+
+async function _renderMatchCardPngUncached(match: MatchItem): Promise<Buffer> {
   const bgDataUri = await resolveImageDataUri(match.thumbnail);
   const statusUpper = match.status === 'live' ? 'LIVE NOW' : match.status === 'upcoming' ? 'UPCOMING' : 'ENDED';
   const badgeColor = match.status === 'live' ? '#dc2626' : match.status === 'upcoming' ? '#d97706' : '#475569';
@@ -865,10 +904,23 @@ async function runAutoPosterTick(): Promise<void> {
 
     if (!needsPost) continue;
 
-    for (const ch of activeChannels) {
-      if (ch.feedFilter !== 'all' && ch.feedFilter !== match.status) continue;
-      if (ch.categoryFilter !== 'all' && ch.categoryFilter.toLowerCase() !== match.category.toLowerCase()) continue;
+    const matchingChannels = activeChannels.filter(
+      (ch) =>
+        (ch.feedFilter === 'all' || ch.feedFilter === match.status) &&
+        (ch.categoryFilter === 'all' || ch.categoryFilter.toLowerCase() === match.category.toLowerCase())
+    );
+    if (matchingChannels.length === 0) continue;
 
+    let cardBuffer: Buffer | undefined;
+    if (store.bot.useWebviewCard !== false) {
+      try {
+        cardBuffer = await renderMatchCardPng(match);
+      } catch {
+        cardBuffer = undefined;
+      }
+    }
+
+    for (const ch of matchingChannels) {
       const buttons: Array<{ text: string; url: string }> = [
         { text: '📺 Watch Match Stream', url: match.link },
       ];
@@ -876,15 +928,6 @@ async function runAutoPosterTick(): Promise<void> {
         buttons.push({ text: ch.customCtaLabel, url: ch.customCtaUrl });
       } else if (ch.attachGrowthPromo && store.growth.globalPromoEnabled && store.growth.targetInviteLink) {
         buttons.push({ text: `🚀 ${store.growth.promoButtonLabel}`, url: store.growth.targetInviteLink });
-      }
-
-      let cardBuffer: Buffer | undefined;
-      if (store.bot.useWebviewCard !== false) {
-        try {
-          cardBuffer = await renderMatchCardPng(match);
-        } catch {
-          cardBuffer = undefined;
-        }
       }
 
       try {

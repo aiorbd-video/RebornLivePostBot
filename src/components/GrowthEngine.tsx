@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ArrowUpRight, Megaphone, Pin, Plus, Rocket, Save, Trash2 } from 'lucide-react';
+import { ArrowUpRight, Loader2, Megaphone, Pin, Plus, Rocket, Save, Trash2 } from 'lucide-react';
 import type { ChannelConfig, GrowthCampaign, GrowthSettings } from '../types';
 import { MatchThumbnail } from './MatchThumbnail';
 
@@ -50,6 +50,8 @@ export function GrowthEngine({
     channels.filter((c) => c.role !== 'growth_target').map((c) => c.id)
   );
   const [runningId, setRunningId] = useState<string | null>(null);
+  const [creatingCamp, setCreatingCamp] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [runStatus, setRunStatus] = useState<{ ok: boolean; text: string } | null>(null);
 
   const totalMembers = channels.reduce((acc, c) => acc + c.memberCount, 0);
@@ -71,18 +73,32 @@ export function GrowthEngine({
 
   const handleCreateCampaign = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!campName.trim() || !campInviteLink.trim() || !campMessage.trim()) return;
-    await onCreateCampaign({
-      name: campName,
-      targetChannelName: campTargetName,
-      targetInviteLink: campInviteLink,
-      buttonLabel: campButtonLabel,
-      messageHtml: campMessage,
-      imageUrl: campImageUrl,
-      sourceChannelIds: campSourceIds,
-      pinMessage: campPin,
-    });
-    setCampName('');
+    if (!campName.trim() || !campInviteLink.trim() || !campMessage.trim() || creatingCamp) return;
+    setCreatingCamp(true);
+    try {
+      await onCreateCampaign({
+        name: campName,
+        targetChannelName: campTargetName,
+        targetInviteLink: campInviteLink,
+        buttonLabel: campButtonLabel,
+        messageHtml: campMessage,
+        imageUrl: campImageUrl,
+        sourceChannelIds: campSourceIds,
+        pinMessage: campPin,
+      });
+      setCampName('');
+    } finally {
+      setCreatingCamp(false);
+    }
+  };
+
+  const handleDeleteCamp = async (id: string) => {
+    setDeletingId(id);
+    try {
+      await onDeleteCampaign(id);
+    } finally {
+      setDeletingId(null);
+    }
   };
 
   const handleLaunch = async (id: string) => {
@@ -325,10 +341,11 @@ export function GrowthEngine({
             </label>
             <button
               type="submit"
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap"
+              disabled={creatingCamp}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
             >
-              <Plus className="w-3.5 h-3.5" />
-              Save Campaign
+              {creatingCamp ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+              {creatingCamp ? 'Saving...' : 'Save Campaign'}
             </button>
           </div>
         </form>
@@ -406,16 +423,25 @@ export function GrowthEngine({
                         disabled={!hasBotToken || runningId === camp.id}
                         className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg whitespace-nowrap"
                       >
-                        <Rocket className="w-3.5 h-3.5" />
+                        {runningId === camp.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Rocket className="w-3.5 h-3.5" />
+                        )}
                         {runningId === camp.id ? 'Sending...' : 'Launch Blast'}
                       </button>
                       <button
                         type="button"
-                        onClick={() => onDeleteCampaign(camp.id)}
+                        onClick={() => handleDeleteCamp(camp.id)}
+                        disabled={deletingId === camp.id}
                         aria-label={`Delete ${camp.name}`}
-                        className="p-2 text-slate-400 hover:text-red-600 border border-slate-200 rounded-lg"
+                        className="p-2 text-slate-400 hover:text-red-600 border border-slate-200 rounded-lg disabled:opacity-50"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        {deletingId === camp.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-700" />
+                        ) : (
+                          <Trash2 className="w-3.5 h-3.5" />
+                        )}
                       </button>
                     </div>
                   </div>
